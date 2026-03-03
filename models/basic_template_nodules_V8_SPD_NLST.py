@@ -1,0 +1,841 @@
+from __future__ import print_function
+
+import os
+import os.path as osp
+import argparse
+import warnings
+
+import torch
+import torchvision.datasets
+from torchvision import transforms
+import numpy as np
+import torch.distributed as dist
+import tqdm
+
+from skimage.transform import resize
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from torch.utils.data import Dataset
+
+from PIL import Image
+
+from utils import TwoCropTransform, extract_features
+from utils.ops import convert_to_cuda, is_root_worker, dataset_with_indices
+from utils.grad_scaler import NativeScalerWithGradNormCount
+from utils.loggerx import LoggerX
+import torch_clustering
+
+
+class LungNoduleDataset(Dataset):
+    torch.set_default_dtype(torch.double)
+    def __init__(self, data_folder, transform=None, train=True, type_dataset='clean',
+                 noise_ratio: float = 0.0, noise_seed: int = 0):
+        """
+        noise_ratio: float en [0,1]. Si >0 y type_dataset=='noisy', entonces ese
+                     porcentaje de las muestras de TRAIN tendrá etiquetas 'ruidosas'
+                     generadas por la lógica R1..R4.
+        noise_seed: semilla para seleccionar qué filas serán ruidosas (reproducible).
+
+        Regla de etiqueta base:
+          - si MMV != -1: label_clean = MMV
+          - si MMV == -1: label_clean = gold_standard
+
+        Split:
+          - 80/20 separado para MMV-available y GS-only, luego concat.
+        """
+
+        print(f'The data folder is: {data_folder}')
+        csv_path = os.path.join(data_folder, "NLST_dataset_all.csv")
+        self.data = pd.read_csv(csv_path)
+        self.type_dataset = type_dataset
+        self.mode = 'train' if train else 'eval'
+        self.transform = transform
+        # Parámetros de ruido
+        self.noise_ratio = float(noise_ratio)
+        self.noise_seed = int(noise_seed)
+
+        # Filtrar filas válidas y crear label_clean 
+        mmv_ok = self.data["MMV"].fillna(-1).astype(float) != -1
+        gs_ok  = self.data["gold_standard"].fillna(-1).astype(float) != -1
+        self.data = self.data[mmv_ok | gs_ok].reset_index(drop=True)
+
+        # label_clean: MMV si existe, si no gold_standard
+        mmv_vals = self.data["MMV"].fillna(-1).astype(float)
+        gs_vals  = self.data["gold_standard"].fillna(-1).astype(float)
+        self.data["label_clean"] = np.where(mmv_vals != -1, mmv_vals, gs_vals).astype(int)
+
+        # Fuente de etiqueta (por trazabilidad)
+        self.data["label_source"] = np.where(mmv_vals != -1, "MMV", "GS")
+
+        #  train_test_split 80/20 + columna split --------
+        idx_all = np.arange(len(self.data))
+        y = self.data["label_clean"].values
+
+        idx_train, idx_test = train_test_split(
+            idx_all,
+            test_size=0.2,
+            random_state=42,
+            shuffle=True,
+            stratify=y 
+        )
+
+        self.data["split"] = "test"
+        self.data.loc[idx_train, "split"] = "train"
+        print(f"Dataset train_test counts:\n{self.data.groupby('split')['label_clean'].value_counts()}")
+
+        if train:
+            self.data = self.data[self.data['split'] == 'train'].reset_index(drop=True)
+        else:
+            self.data = self.data[self.data['split'] == 'test'].reset_index(drop=True)
+
+
+        # Precompute noisy indices (solo en train + noisy)
+        self.noisy_indices = set()
+        if (train and self.type_dataset == 'noisy') and (len(self.data) > 0):
+            n = len(self.data)
+            k = int(np.floor(self.noise_ratio * n))
+            print(f"#######################################################")
+            print(f"Adding noise to {k}/{n} samples ({100*self.noise_ratio:.1f}%)")
+            print(f"n: {n}, k: {k}")
+            k = max(0, min(int(round(k)), n))
+
+            print(f"n: {n}, k: {k}")
+
+            if k > 0:
+                rng = np.random.RandomState(self.noise_seed)
+                chosen = rng.choice(np.arange(n), size=k, replace=False)
+                self.noisy_indices = set(int(x) for x in chosen)
+                print("Noisy indices:", self.noisy_indices)
+            print(f"Noise: {len(self.noisy_indices)}/{len(self.data)} ({100*len(self.noisy_indices)/max(1,len(self.data)):.1f}%)")
+
+    def __len__(self):
+        return len(self.data)
+
+    @staticmethod
+    def load_npy_file(file_path: str) -> np.ndarray:
+        try:
+            return np.load(file_path)
+        except Exception as e:
+            print(f"⚠️ Error loading {file_path}: {e}")
+            return None
+
+    @staticmethod
+    def normalize_image(image: np.ndarray) -> np.ndarray:
+        # print(f"The image before normalization: {image.shape}")
+        image = image.astype(np.double)
+        min_val, max_val = image.min(), image.max()
+        if max_val > min_val:
+            return (image - min_val) / (max_val - min_val)
+        return image - min_val
+
+    @staticmethod
+    def resize_image(image: np.ndarray, shape=(32, 32)) -> np.ndarray:
+        # shape esperado (H, W, C)
+        # resized = resize(image, shape, mode='reflect', anti_aliasing=True)}
+        resized = resize(image, shape, anti_aliasing=True)
+        return resized
+
+    @staticmethod
+    def prepare_data(file_path: str) -> np.ndarray:
+        npy_data = LungNoduleDataset.load_npy_file(file_path)
+
+        # Normalizar a 0..1 np.double
+        npy_data = LungNoduleDataset.normalize_image(npy_data)
+
+        # Resize a (H,W,C)
+        npy_data = LungNoduleDataset.resize_image(npy_data, shape=(32, 32))
+
+        return npy_data.astype(np.double)  # convertir a double para ToPILImage
+
+    def get_labels_array(self, split=None):
+        """
+        Devuelve np.array de etiquetas reproducible y consistente con __getitem__.
+
+        Regla:
+        - base = label_clean (MMV si existe, si no gold_standard)
+        - si type_dataset=='noisy' y el índice i está en noisy_indices:
+                label = 1 - base
+            sino:
+                label = base
+
+        """
+        # seleccionar el subset
+        if split is None:
+            sel = self.data.reset_index(drop=True)
+        else:
+            sel = self.data[self.data["split"] == split].reset_index(drop=True)
+
+        labels = []
+        for i, row in sel.iterrows():
+            base = int(row["label_clean"])
+
+            if (self.type_dataset == "noisy") and (split == "train" or self.mode == "train") and (i in self.noisy_indices):
+                labels.append(1 - base)
+            else:
+                labels.append(base)
+
+        return np.array(labels, dtype=int)
+
+    def __getitem__(self, idx):
+        img_path = self.data.iloc[idx]['folder']
+        folder = os.listdir(img_path)[0]
+        img_path = os.path.join(img_path, folder)
+        folder = os.listdir(img_path)[0]
+        img_path = os.path.join(img_path, folder)
+        # print(f"Loading image from path: {img_path}")
+        image = self.prepare_data(img_path)
+
+        image_pil = Image.fromarray((image * 255).astype(np.uint8))
+
+        # Re-etiquetamiento con respecto a label_clean ---
+        base = int(self.data.iloc[idx]["label_clean"])  # ya viene MMV o gold_standard
+        is_train = (self.mode == "train")
+
+        if (self.type_dataset == "noisy") and is_train and (idx in self.noisy_indices):
+            label_val = 1 - base
+        else:
+            label_val = base
+
+        label = torch.tensor(label_val, dtype=torch.long)        
+        # print(f"El label era: {base}, ahora es: {label_val} (índice {idx})")
+
+        # aplica transform
+        if self.transform:
+            views = self.transform(image_pil)
+            # print("VIEWSSS:", views.shape)
+            # En TCL se esperan 3 vistas durante entrenamiento: [weak, aug1, aug2]
+            if is_train:
+                if not (isinstance(views, (list, tuple)) and len(views) == 3):
+                    raise ValueError("En modo train, el transform debe devolver una lista/tupla de 3 tensores: [im_w, im_q, im_k].")
+                return views, label
+
+            # En eval/memory devolvemos una única vista (la 'weak' / primera)
+            if isinstance(views, (list, tuple)):
+                return views[0], label
+            if torch.is_tensor(views):
+                return views, label
+            raise ValueError("Transform en modo eval/memory devolvió tipo inesperado.")
+
+        # fallback sin transform
+        single = transforms.ToTensor()(image_pil)
+        if is_train:
+            return [single, single, single], label
+        return single, label
+
+
+
+class TrainTask(object):
+    torch.set_default_dtype(torch.double)
+    single_view = False
+    l2_normalize = True
+
+    def __init__(self, opt):
+        self.opt = opt
+
+        self.verbose = is_root_worker()
+        total_batch_size = opt.batch_size * opt.acc_grd_step
+        if dist.is_initialized():
+            total_batch_size *= dist.get_world_size()
+        opt.learning_rate = opt.learning_rate * (total_batch_size / 256)
+        if opt.resume_epoch > 0:
+            opt.run_name = opt.resume_name
+        self.cur_epoch = 1
+        self.logger = LoggerX(save_root=osp.join('./ckpt', opt.run_name),
+                              enable_wandb=opt.wandb,
+                              config=opt,
+                              project=opt.project_name,
+                              entity=opt.entity,
+                              name=opt.run_name)
+        self.feature_extractor = None
+        self.set_loader()
+        self.set_model()
+        self.scaler = NativeScalerWithGradNormCount(amp=opt.amp)
+        self.logger.append(self.scaler, name='scaler')
+
+    @staticmethod
+    def build_default_options():
+        parser = argparse.ArgumentParser('Default arguments for training of different methods')
+
+        parser.add_argument('--save_freq', type=int, default=50, help='save frequency')
+        parser.add_argument('--test_freq', type=int, default=50, help='test frequency')
+        parser.add_argument('--wandb', help='wandb', action='store_true')
+        parser.add_argument('--project_name', help='wandb project_name', type=str, default='TLC_SOA')
+        parser.add_argument('--entity', help='wandb project_name', type=str, default='arumota_bivl2ab')
+        parser.add_argument('--run_name', type=str, help='each run name')
+
+        parser.add_argument('--num_workers', type=int, default=1, help='num of workers to use')
+        parser.add_argument('--resume_epoch', type=int, default=0, help='number of training epochs')
+        parser.add_argument('--resume_name', type=str)
+        parser.add_argument('--local_rank', default=0, type=int)
+        parser.add_argument('--seed', default=0, type=int)
+        parser.add_argument('--eval_metric', nargs='+', type=str,
+                            default=['nmi', 'acc', 'ari'], help='evaluation metric NMI ACC ARI')
+
+        # optimization
+        parser.add_argument('--weight_decay', type=np.double, default=1e-4, help='weight decay')
+        parser.add_argument('--momentum', type=np.double, default=0.9, help='momentum')
+        parser.add_argument('--amp', help='amp', action='store_true')
+        # parser.add_argument('--encoder_name', type=str, help='the type of encoder', default='bigresnet18')
+        parser.add_argument('--encoder_name', type=str, help='the type of encoder', default='spd_head_module')
+        parser.add_argument('--batch_size', type=int, default=64, help='batch_size')
+        parser.add_argument('--epochs', type=int, default=1000, help='number of training epochs')
+
+        # learning rate
+        parser.add_argument('--learning_rate', type=np.double, default=0.05, help='base learning rate')
+        parser.add_argument('--learning_eta_min', type=np.double, default=0.01, help='base learning rate')
+        parser.add_argument('--lr_decay_gamma', type=np.double, default=0.1)
+        parser.add_argument('--lr_decay_milestone', nargs='+', type=int, default=[60, 80])
+        parser.add_argument('--step_lr', help='step_lr', action='store_true')
+
+        parser.add_argument('--acc_grd_step', help='acc_grd_step', type=int, default=1)
+        parser.add_argument('--warmup_epochs', type=int, default=100, help='warmup epochs')
+        parser.add_argument('--dist', help='use  for clustering', action='store_true')
+        parser.add_argument('--num_devices', type=int, default=-1, help='warmup epochs')
+
+        # dataset
+        parser.add_argument('--whole_dataset', action='store_true', help='use whole dataset')
+        parser.add_argument('--pin_memory', action='store_true', help='pin_memory for dataloader')
+        parser.add_argument('--dataset', type=str, default='LIDC', help='dataset')
+        parser.add_argument('--data_folder', type=str, default='/data/Datasets/Lungs/CSVs',
+                            help='path to custom dataset')
+        parser.add_argument('--label_file', type=str, default=None, help='path to label file (numpy format)')
+        parser.add_argument('--img_size', type=int, default=32, help='parameter for RandomResizedCrop')
+        parser.add_argument('--num_cluster', type=int, help='num_cluster')
+        parser.add_argument('--test_resized_crop', action='store_true', help='imagenet test transform')
+        parser.add_argument('--resized_crop_scale', type=np.double, help='randomresizedcrop scale', default=0.08)
+
+        parser.add_argument('--model_name', type=str, help='the type of method', default='supcon')
+        parser.add_argument('--use_gaussian_blur', help='use_gaussian_blur', action='store_true')
+        parser.add_argument('--save_checkpoints', help='save_checkpoints', action='store_true')
+
+        # SSL setting
+        parser.add_argument('--feat_dim', type=int, default=2048, help='projection feat_dim')
+        parser.add_argument('--data_resample', help='data_resample', action='store_true')
+        parser.add_argument('--reassign', type=int, help='reassign kmeans', default=1)
+
+        return parser
+
+    @staticmethod
+    def build_options():
+        pass
+
+    def build_dataloader(self,
+                     dataset_name,
+                     transform,
+                     batch_size,
+                     drop_last=False,
+                     shuffle=False,
+                     sampler=False,   # renombrado para evitar colisión
+                     train=False,
+                     memory=False,
+                     data_resample=False,
+                     label_file=None):
+
+        opt = self.opt
+        data_root = opt.data_folder
+
+        if(train == True):
+            dataset = LungNoduleDataset(data_root, transform=transform, train=train,
+                            type_dataset='noisy', noise_ratio=0.5, noise_seed=42)
+
+        else:
+            dataset = LungNoduleDataset(data_root, transform=transform, train=train, type_dataset='clean')
+        
+        if memory:
+            dataset.mode = 'memory'
+        else:
+            dataset.mode = 'train' if train else 'eval'
+        
+
+        # si quieres las labels que correspondan al dataloader construído:
+        if memory:
+            # en tu caso llamas build_dataloader(..., train=True, memory=True)
+            # entonces las etiquetas correspondientes deberían ser las del split 'train'
+            labels = dataset.get_labels_array(split='train')
+        else:
+            labels = dataset.get_labels_array(split='train' if train else 'test')
+
+        # Igual que en el template original: en el loader de TRAIN (pero no en memory) necesitamos devolver índices
+        # para que TCL pueda mantener pseudo-labels por muestra.
+        with_indices = train and (not memory)
+        if with_indices:
+            dataset = dataset_with_indices(dataset)
+
+        # sampler_obj = None
+        if sampler:
+            if dist.is_initialized():
+                from utils.sampler import RandomSampler
+                if shuffle and data_resample:
+                    num_iter = len(dataset) // (batch_size * dist.get_world_size())
+                    sampler = RandomSampler(dataset=dataset, batch_size=batch_size, num_iter=num_iter,
+                                                restore_iter=0, weights=None, replacement=True, seed=0, shuffle=True)
+                else:
+                    sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=shuffle)
+            else:
+                sampler = None
+
+        prefetch_factor = 2
+        persistent_workers = True
+        
+        dataloader = torch.utils.data.DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=(False if sampler is not None else shuffle),
+            num_workers=opt.num_workers,
+            pin_memory=opt.pin_memory,
+            sampler=sampler,
+            drop_last=drop_last,
+            persistent_workers=persistent_workers,
+            prefetch_factor=prefetch_factor
+        )
+
+
+        return dataloader, labels, sampler
+
+    def train_transform(self, normalize):
+        '''
+        simclr transform
+        :param normalize:
+        :return:
+        '''
+        opt = self.opt
+
+        def normalize_image(image: np.ndarray) -> np.ndarray:
+            image = image.astype(np.double)
+            min_val, max_val = image.min(), image.max()
+            if max_val > min_val:
+                image = (image - min_val) / (max_val - min_val)
+            else:
+                image = image - min_val
+            return image
+
+        def zscore_tensor(t: torch.Tensor):
+            mean, std = t.mean(), t.std()
+            if std < 1e-6:
+                return t - mean
+            return (t - mean) / (t.std() + 1e-6)
+
+        def zscore_pil(img):
+            """
+            Aplica normalización Z-score a una imagen PIL.
+            Convierte a double temporalmente, calcula media y std en escala [0,1],
+            y devuelve una nueva PIL.Image normalizada.
+            """
+            # Convertir PIL → NumPy (double)
+            arr = np.array(img).astype(np.double)
+
+            mean, std = arr.mean(), arr.std()
+            if std < 1e-6:
+                arr = arr - mean
+            else:
+                arr = (arr - mean) / (std + 1e-6)
+
+            # Escalar de nuevo a [0,255] y convertir a uint8 para regresar a PIL
+            arr = ((arr - arr.min()) / (arr.max() - arr.min() + 1e-6) * 255).astype(np.uint8)
+            
+            # Volver a PIL
+            from PIL import Image
+            return Image.fromarray(arr)
+
+        train_transform = [
+            # zscore_tensor,
+            transforms.RandomResizedCrop(size=opt.img_size, 
+                                         scale=(0.85, 1.0),        # antes: (opt.resized_crop_scale, 1)
+                                        ratio=(0.95, 1.05),       # para no distorsionar morfología
+                                        ),
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomRotation(8),
+            transforms.RandomAffine(degrees=0, translate=(0.03, 0.03), scale=(0.95, 1.105), shear=2),
+            transforms.GaussianBlur(kernel_size=3, sigma=(0.05, 0.2)),
+            transforms.ToTensor(),
+            # zscore_tensor
+        ]
+
+        train_transform = transforms.Compose(train_transform)
+        if not self.single_view:
+            train_transform = TwoCropTransform(train_transform)
+            print("Using TwoCropTransform for training augmentation.")
+            print("TRAIN TRANSFORM:", train_transform)
+        return train_transform
+
+    def test_transform(self, normalize):
+        opt = self.opt
+
+        def resize(image):
+            size = (opt.img_size, opt.img_size)
+            if image.size == size:
+                return image
+            return image.resize(size)
+
+        def normalize_image(image: np.ndarray) -> np.ndarray:
+            # image = image.astype(np.double)
+            min_val, max_val = image.min(), image.max()
+            if max_val > min_val:
+                image = (image - min_val) / (max_val - min_val)
+            else:
+                image = image - min_val
+            return image
+
+        def zscore_tensor(t: torch.Tensor):
+            mean, std = t.mean(), t.std()
+            if std < 1e-6:
+                return t - mean
+            return (t - mean) / (t.std() + 1e-6)
+
+        def zscore_pil(img):
+            """
+            Aplica normalización Z-score a una imagen PIL.
+            Convierte a double temporalmente, calcula media y std en escala [0,1],
+            y devuelve una nueva PIL.Image normalizada.
+            """
+            # Convertir PIL → NumPy (double)
+            arr = np.array(img).astype(np.double)
+
+            mean, std = arr.mean(), arr.std()
+            if std < 1e-6:
+                arr = arr - mean
+            else:
+                arr = (arr - mean) / (std + 1e-6)
+
+            # Escalar de nuevo a [0,255] y convertir a uint8 para regresar a PIL
+            arr = ((arr - arr.min()) / (arr.max() - arr.min() + 1e-6) * 255).astype(np.uint8)
+            
+            # Volver a PIL
+            from PIL import Image
+            return Image.fromarray(arr)
+
+        test_transform = []
+        # if opt.test_resized_crop:
+        #     test_transform += [transforms.Resize(32), transforms.CenterCrop(224)]
+        test_transform += [
+            # resize,
+            # transforms.Lambda(lambda img: normalize_image(img))
+            # normalize_image
+            # zscore_pil,
+            # transforms.RandomResizedCrop(size=opt.img_size, scale=(opt.resized_crop_scale, 1.)),
+            # transforms.RandomHorizontalFlip(),
+            # transforms.RandomRotation(8),
+            transforms.ToTensor(),
+            # zscore_tensor
+        ]
+
+        test_transform = transforms.Compose(test_transform)
+        return test_transform
+
+    @staticmethod
+    def normalize(dataset_name):
+        normalize_params = {
+            'mnist': [(0.1307,), (0.3081,)],
+            'cifar10': [(0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)],
+            'cifar20': [(0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)],
+            'cifar100': [(0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)],
+            'imagenet': [(0.485, 0.456, 0.406), (0.229, 0.224, 0.225)],
+            # 'LIDC': [(0.485, 0.456, 0.406), (0.229, 0.224, 0.225)],
+        }
+        if dataset_name not in normalize_params.keys():
+            mean, std = normalize_params['imagenet']
+            print(f'Dataset {dataset_name} does not exist in normalize_params,'
+                  f' use default normalizations: mean {str(mean)}, std {str(std)}.')
+        else:
+            mean, std = normalize_params[dataset_name]
+
+        normalize = transforms.Normalize(mean=mean, std=std, inplace=True)
+        return normalize
+
+    def set_loader(self):
+        opt = self.opt
+
+        # normalize = self.normalize(opt.dataset)
+        normalize = opt.dataset
+
+        train_transform = self.train_transform(normalize)
+        self.logger.msg_str(f'set train transform... \n {str(train_transform)}')
+
+        train_loader, labels, sampler = self.build_dataloader(
+            dataset_name=opt.dataset,
+            transform=train_transform,
+            batch_size=opt.batch_size,
+            shuffle=True,
+            drop_last=True,
+            sampler=True,
+            train=True,
+            memory=False,
+            data_resample=opt.data_resample,
+            label_file=opt.label_file)
+
+        # Test train loader
+        print("DEBUG build_dataloader train: dataset length:", len(train_loader))
+        print("DEBUG build_dataloader train: labels len:", len(labels))
+        # it = iter(train_loader)
+        # images, labels = next(it)
+        # print("train images type:", type(images), "len:", len(images))
+        # for i, v in enumerate(images):
+        #     print("train view", i, "shape:", v.shape)
+        # print("train labels:", labels.shape)
+
+
+        if sampler is None:
+            sampler = train_loader.sampler
+        self.logger.msg_str(f'set train dataloader with {len(train_loader)} iterations...')
+
+        test_transform = self.test_transform(normalize)
+        self.logger.msg_str(f'set test transform... \n {str(test_transform)}')
+
+        if 'imagenet' in opt.dataset:
+            if not opt.test_resized_crop:
+                warnings.warn('ImageNet should center crop during testing...')
+        test_loader = self.build_dataloader(opt.dataset,
+                                            test_transform,
+                                            train=False,
+                                            sampler=True,
+                                            shuffle=False,
+                                            memory=False,
+                                            drop_last=False,
+                                            batch_size=opt.batch_size)[0]
+
+        # Test test loader
+        print("DEBUG build_dataloader test: dataset length:", len(test_loader))
+        print("DEBUG build_dataloader test: labels len:", len(labels))
+        # it = iter(test_loader)
+        # images, labels = next(it)
+        # print("test images type:", type(images), "len:", len(images))
+        # for i, v in enumerate(images):
+        #     print("test view", i, "shape:", v.shape)
+        # print("test labels:", labels.shape)
+        # self.logger.msg_str(f'set test dataloader with {len(test_loader)} iterations...')
+
+        memory_loader = self.build_dataloader(opt.dataset,
+                                              test_transform,
+                                              train=True,
+                                              batch_size=opt.batch_size,
+                                              shuffle=False,
+                                              drop_last=False,
+                                              sampler=True,
+                                              memory=True,
+                                              label_file=opt.label_file)[0]
+
+        # test memory loader (o test loader)
+        print("DEBUG build_dataloader memory: dataset length:", len(memory_loader))
+        print("DEBUG build_dataloader memory: labels len:", len(labels))
+        # it2 = iter(memory_loader)
+        # images2, labels2 = next(it2)
+        # print("memory images type:", type(images2))
+        # if isinstance(images2, (list, tuple)):
+        #     print("memory first element shape:", images2[0].shape)
+        # else:
+        #     print("memory shape:", images2.shape)
+        # print("memory labels:", labels2.shape)
+
+        self.logger.msg_str(f'set memory dataloader with {len(memory_loader)} iterations...')
+
+       
+
+        self.test_loader = test_loader
+        self.memory_loader = memory_loader
+        self.train_loader = train_loader
+        self.sampler = sampler
+        self.iter_per_epoch = len(train_loader)
+        self.num_classes = len(np.unique(labels[labels >= 0]))
+        print("El numero de clases esss:", self.num_classes, np.unique(labels[labels >= 0]))
+        print("Los labels sonnnn:", labels)
+        self.num_samples = len(labels)
+        # self.gt_labels = torch.from_numpy(labels).cuda()
+        if isinstance(labels, torch.Tensor):
+            self.gt_labels = labels.cuda()
+        else:
+            self.gt_labels = torch.from_numpy(labels).cuda()
+        self.num_cluster = self.num_classes if opt.num_cluster is None else opt.num_cluster
+        opt.num_cluster = self.num_cluster
+        self.psedo_labels = torch.zeros((self.num_samples,)).long().cuda()
+
+        self.logger.msg_str('load {} images...'.format(self.num_samples))
+
+    def fit(self):
+        opt = self.opt
+        if opt.resume_epoch > 0:
+            self.logger.load_checkpoints(opt.resume_epoch)
+
+        n_iter = self.iter_per_epoch * opt.resume_epoch + 1
+        self.cur_epoch = int(opt.resume_epoch + 1)
+        # training routine
+        self.progress_bar = tqdm.tqdm(total=self.iter_per_epoch * opt.epochs, disable=not self.verbose, initial=n_iter)
+
+        # if n_iter == 1:
+        #     self.psedo_labeling(n_iter)
+        #     self.test(n_iter)
+        self.psedo_labeling(n_iter)
+        while True:
+            self.sampler.set_epoch(self.cur_epoch)
+            for inputs in self.train_loader:
+                inputs, indices = convert_to_cuda(inputs)
+                self.adjust_learning_rate(n_iter)
+                # print("DEBUG: in train, inputs type:", type(inputs), "shape:", inputs.shape, "indices shape:", indices.shape, "n_iter:", n_iter)
+                self.train(inputs, indices, n_iter)
+                self.progress_bar.refresh()
+                self.progress_bar.update()
+                n_iter += 1
+
+            cur_epoch = self.cur_epoch
+            self.logger.msg([cur_epoch, ], n_iter)
+
+            apply_kmeans = (self.cur_epoch % opt.reassign) == 0
+            if (self.cur_epoch % opt.test_freq == 0) or (self.cur_epoch % opt.save_freq == 0) or apply_kmeans:
+                if opt.save_checkpoints:
+                    self.logger.checkpoints(int(self.cur_epoch))
+
+            if apply_kmeans:
+                self.psedo_labeling(n_iter)
+
+            if (self.cur_epoch % opt.test_freq == 0) or apply_kmeans:
+                self.test(n_iter)
+                torch.cuda.empty_cache()
+
+            self.cur_epoch += 1
+
+            if self.cur_epoch > opt.epochs:
+                break
+
+    def set_model(opt):
+        pass
+
+    @torch.no_grad()
+    def test(self, n_iter):
+        opt = self.opt
+        if opt.whole_dataset:
+            return
+
+        test_features, test_labels = extract_features(self.feature_extractor, self.test_loader)
+        if hasattr(self, 'mem_data') and self.mem_data['epoch'] == self.cur_epoch:
+            mem_features, mem_labels = self.mem_data['features'], self.mem_data['labels']
+        else:
+            mem_features, mem_labels = extract_features(self.feature_extractor, self.memory_loader)
+            if self.l2_normalize:
+                mem_features.div_(torch.linalg.norm(mem_features, dim=1, ord=2, keepdim=True))
+        if self.l2_normalize:
+            test_features.div_(torch.linalg.norm(test_features, dim=1, ord=2, keepdim=True))
+
+        from utils.knn_monitor import knn_monitor
+        knn_acc = knn_monitor(
+            mem_features,
+            mem_labels,
+            test_features,
+            test_labels,
+            knn_k=20,
+            knn_t=0.07)
+        self.logger.msg([knn_acc, ], n_iter)
+
+    def train(self, inputs, indices, n_iter):
+        pass
+
+    def cosine_annealing_LR(self, n_iter):
+        opt = self.opt
+
+        epoch = n_iter / self.iter_per_epoch
+        max_lr = opt.learning_rate
+        min_lr = max_lr * opt.learning_eta_min
+        # warmup
+        if epoch < opt.warmup_epochs:
+            # lr = (max_lr - min_lr) * epoch / opt.warmup_epochs + min_lr
+            lr = opt.learning_rate * epoch / opt.warmup_epochs
+        else:
+            lr = min_lr + 0.5 * (max_lr - min_lr) * (1 + np.cos((epoch - opt.warmup_epochs) * np.pi / opt.epochs))
+        return lr
+
+    def step_LR(self, n_iter):
+        opt = self.opt
+        lr = opt.learning_rate
+        epoch = n_iter / self.iter_per_epoch
+        if epoch < opt.warmup_epochs:
+            # lr = (max_lr - min_lr) * epoch / opt.warmup_epochs + min_lr
+            lr = opt.learning_rate * epoch / opt.warmup_epochs
+        else:
+            for milestone in opt.lr_decay_milestone:
+                lr *= opt.lr_decay_gamma if epoch >= milestone else 1.
+        return lr
+
+    def adjust_learning_rate(self, n_iter):
+        opt = self.opt
+        if opt.step_lr:
+            lr = self.step_LR(n_iter)
+        else:
+            lr = self.cosine_annealing_LR(n_iter)
+
+        for i in range(len(self.optimizer.param_groups)):
+            self.optimizer.param_groups[i]['lr'] = lr
+        self.logger.msg([lr, ], n_iter)
+
+    def clustering(self, features, n_clusters):
+        opt = self.opt
+
+        kwargs = {
+            'metric': 'cosine' if self.l2_normalize else 'euclidean',
+            'distributed': True,
+            'random_state': 0,
+            'n_clusters': n_clusters,
+            'verbose': True
+        }
+        clustering_model = torch_clustering.PyTorchKMeans(init='k-means++', max_iter=300, tol=1e-4, **kwargs)
+
+        psedo_labels = clustering_model.fit_predict(features)
+        cluster_centers = clustering_model.cluster_centers_
+        return psedo_labels, cluster_centers
+
+    @torch.no_grad()
+    def psedo_labeling(self, n_iter):
+        opt = self.opt
+
+        torch.cuda.empty_cache()
+        self.logger.msg_str('Generating the psedo-labels')
+
+        mem_features, mem_labels = extract_features(self.feature_extractor, self.memory_loader)
+        if self.l2_normalize:
+            # mem_features = F.normalize(mem_features, dim=1)
+            mem_features.div_(torch.linalg.norm(mem_features, dim=1, ord=2, keepdim=True))
+
+        psedo_labels, cluster_centers = self.clustering(mem_features, self.num_cluster)
+        dist.barrier()
+        global_std = torch.std(mem_features, dim=0).mean()
+
+        self.logger.msg_str(torch.unique(psedo_labels.cpu(), return_counts=True))
+        self.logger.msg_str(torch.unique(mem_labels.long().cpu(), return_counts=True))
+
+        results = torch_clustering.evaluate_clustering(mem_labels.cpu().numpy(),
+                                                       psedo_labels.cpu().numpy(),
+                                                       eval_metric=opt.eval_metric,
+                                                       phase='ema_train')
+        results['global_std'] = global_std
+        self.logger.msg(results, n_iter)
+
+        dist.broadcast(psedo_labels, src=0)
+        dist.broadcast(cluster_centers, src=0)
+
+        self.psedo_labels.copy_(psedo_labels)
+        self.cluster_centers = cluster_centers
+        self.mem_data = {
+            'features': mem_features,
+            'labels': mem_labels,
+            'epoch': self.cur_epoch
+        }
+
+        if opt.data_resample:
+            counts = torch.unique(psedo_labels.cpu(), return_counts=True)[1]
+            weights = torch.zeros(psedo_labels.size()).double()
+            for l in range(counts.size(0)):
+                weights[psedo_labels == l] = psedo_labels.size(0) / counts[l]
+            self.sampler.set_weights(weights)
+            self.logger.msg_str(f'set the weights of train dataloader as {weights.cpu().numpy()}')
+
+        torch.cuda.empty_cache()
+
+    def collect_params(self, *models, exclude_bias_and_bn=True):
+        param_list = []
+        for model in models:
+            for name, param in model.named_parameters():
+                param_dict = {
+                    'name': name,
+                    'params': param,
+                }
+                if exclude_bias_and_bn and any(s in name for s in ['bn', 'bias']):
+                    param_dict.update({'weight_decay': 0., 'lars_exclude': True})
+                param_list.append(param_dict)
+        return param_list
