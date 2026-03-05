@@ -209,14 +209,14 @@ class TCL(TrainTask):
         context_noise_auc = roc_auc_score(is_clean, confidence.cpu().numpy())
 
         import os
-        noise = '0.2'
-        np.save(os.path.join("/data/arumota/TCL_Segmentations/test_labels_" + noise,  str(n_iter) + "_clean_labels.npy"), clean_labels.cpu())
-        np.save(os.path.join("/data/arumota/TCL_Segmentations/test_labels_" + noise,  str(n_iter) + "_confidence.npy"), confidence.cpu())
-        np.save(os.path.join("/data/arumota/TCL_Segmentations/test_labels_" + noise,  str(n_iter) + "_test_labels.npy"), test_labels.cpu())
-        np.save(os.path.join("/data/arumota/TCL_Segmentations/test_labels_" + noise,  str(n_iter) + "_test_cluster_labels.npy"), test_cluster_labels.cpu())
-        np.save(os.path.join("/data/arumota/TCL_Segmentations/test_labels_" + noise,  str(n_iter) + "_cluster_labels.npy"), cluster_labels.cpu())
-        np.save(os.path.join("/data/arumota/TCL_Segmentations/test_labels_" + noise,  str(n_iter) + "_test_cluster_labels_argmax.npy"), torch.argmax(test_cluster_labels, dim=1).double().mean().cpu())
-        np.save(os.path.join("/data/arumota/TCL_Segmentations/test_labels_" + noise,  str(n_iter) + "test_features.npy"), test_features.cpu())
+        noise = '0.5'
+        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_clean_labels.npy"), clean_labels.cpu())
+        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_confidence.npy"), confidence.cpu())
+        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_test_labels.npy"), test_labels.cpu())
+        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_test_cluster_labels.npy"), test_cluster_labels.cpu())
+        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_cluster_labels.npy"), cluster_labels.cpu())
+        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_test_cluster_labels_argmax.npy"), torch.argmax(test_cluster_labels, dim=1).double().mean().cpu())
+        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "test_features.npy"), test_features.cpu())
 
         self.logger.msg([estimated_noise_ratio, noise_accuracy,
                          context_noise_auc, train_acc, test_acc, knn_acc], n_iter)

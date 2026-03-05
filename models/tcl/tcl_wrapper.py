@@ -16,9 +16,9 @@ def mixup_segmentation(input, seg, alpha=1.0):
     lam_expanded = lam.view([-1] + [1] * (input.dim() - 1))
 
     input = lam_expanded * input + (1. - lam_expanded) * torch.mul(input[randind], seg[randind])
-    # np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_dil/mixup_input.npy"), input.cpu())
-    # np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_dil/randind.npy"), randind.cpu())
-    # np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_dil/lam.npy"), lam.unsqueeze(1).cpu())
+    # np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_dil/mixup_input.npy"), input.cpu())
+    # np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_dil/randind.npy"), randind.cpu())
+    # np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_dil/lam.npy"), lam.unsqueeze(1).cpu())
     return input, randind, lam.unsqueeze(1)
 
 
@@ -59,9 +59,9 @@ def mixup(input, seg, alpha=1.0): #_sobel_SPD
     # input = torch.sqrt(F.conv2d(input.cuda(), sobel_x, padding=1) ** 2 +
     #                        F.conv2d(input.cuda(), sobel_y, padding=1) ** 2)
 
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_sobel_seg/mixup_input.npy"), input.cpu())
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_sobel_seg/randind.npy"), randind.cpu())
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_sobel_seg/lam.npy"), lam.unsqueeze(1).cpu())
+    # np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_sobel_seg/mixup_input.npy"), input.cpu())
+    # np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_sobel_seg/randind.npy"), randind.cpu())
+    # np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_sobel_seg/lam.npy"), lam.unsqueeze(1).cpu())
     return input, randind, lam.unsqueeze(1)
 
 
@@ -96,9 +96,9 @@ def mixup_sobel_ResNet(input, seg, alpha=1.0):
     
 
 
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_sobel_seg/mixup_input.npy"), input.cpu())
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_sobel_seg/randind.npy"), randind.cpu())
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_sobel_seg/lam.npy"), lam.unsqueeze(1).cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_sobel_seg/mixup_input.npy"), input.cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_sobel_seg/randind.npy"), randind.cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_sobel_seg/lam.npy"), lam.unsqueeze(1).cpu())
     return input, randind, lam.unsqueeze(1)
 
 
@@ -128,9 +128,9 @@ def mixup_morph_spd(input, seg, alpha=1.0):
     input = lam_expanded * input + (1. - lam_expanded) * top_hat_img#torch.mul(input[randind], seg[randind])
 
 
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_top/mixup_input.npy"), input.cpu())
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_top/randind.npy"), randind.cpu())
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_top/lam.npy"), lam.unsqueeze(1).cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_top/mixup_input.npy"), input.cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_top/randind.npy"), randind.cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_top/lam.npy"), lam.unsqueeze(1).cpu())
     return input, randind, lam.unsqueeze(1)
 
 def mixup_attention_spd(input, seg, alpha=1.0):
@@ -147,9 +147,9 @@ def mixup_attention_spd(input, seg, alpha=1.0):
     lam_expanded = lam.view([-1] + [1] * (input.dim() - 1))
 
     input = lam_expanded * input + (1. - lam_expanded) * torch.mul(input[randind], seg[randind])
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_att/mixup_input.npy"), input.cpu())
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_att/randind.npy"), randind.cpu())
-    np.save(os.path.join("/data/arumota/TCL_Segmentations/test_mixup_att/lam.npy"), lam.unsqueeze(1).cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_att/mixup_input.npy"), input.cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_att/randind.npy"), randind.cpu())
+    np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_mixup_att/lam.npy"), lam.unsqueeze(1).cpu())
     return input, randind, lam.unsqueeze(1)
 
 
