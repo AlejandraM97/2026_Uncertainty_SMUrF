@@ -1,11 +1,5 @@
 # -*- coding: UTF-8 -*-
-'''
-@Project : ProPos 
-@File    : main.py
-@Author  : Zhizhong Huang from Fudan University
-@Homepage: https://hzzone.github.io/
-@Date    : 2022/10/19 9:24 PM 
-'''
+
 
 import os
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
@@ -24,7 +18,7 @@ from datetime import datetime
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 from models.basic_template_nodules_SPD_CL_Seg_Dilat import TrainTask
-# from models.basic_template_nodules_ResNet_CL_Seg_Dilat import TrainTask
+# # from models.basic_template_nodules_ResNet_CL_Seg_Dilat import TrainTask
 
 
 from models import model_dict

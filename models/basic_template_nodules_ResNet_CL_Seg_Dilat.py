@@ -416,7 +416,7 @@ class TrainTask(object):
         if(train == True):
             dataset = LungNoduleDataset(data_root, transform=transform, train=train,
                             type_dataset='noisy', noise_ratio=0.5, noise_seed=42)
-
+            
         else:
             dataset = LungNoduleDataset(data_root, transform=transform, train=train, type_dataset='clean')
         

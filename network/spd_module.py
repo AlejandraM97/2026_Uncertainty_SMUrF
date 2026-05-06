@@ -218,6 +218,30 @@ class SPD_union(nn.Module):
         result = T.stack((first_attn, secnd_attn))
         
         return self.rearrange_for(result)
+    
+class SPD_union_1H(nn.Module):
+    def __init__(self, in_dim, filters_head, num_multiheads):
+        super(SPD_union_1H, self).__init__()  
+        
+        self.in_dim = in_dim
+        self.filters_head = filters_head
+        self.num_multiheads = num_multiheads
+        
+        self.covariancePooling = nn_spd.CovPool()        
+        self.bimap_log_1st = nn.Sequential(
+                            nn_spd.BiMap(1, 1, 32, 16, dtype=T.double, device='cpu'),
+                            #(No.Mat output,No.matrices input,Size input,size output)
+                            nn_spd.ReEig(),                                           
+                            nn_spd.LogEig())       
+            
+    def forward(self, x):
+        m_batchsize, C, width, height = x.size()
+        first_attn = x.view(x.size(0),x.size(1), -1)
+
+        first_attn = self.covariancePooling(first_attn) #(Bsize, 1, 32, 32)
+        first_attn = self.bimap_log_1st(first_attn) #(Bsize, 1, 32, 32)
+        
+        return first_attn
 
 class RFBMultiHAttnNetwork_V3(nn.Module):
     def __init__(self):
@@ -229,12 +253,14 @@ class RFBMultiHAttnNetwork_V3(nn.Module):
             nn.BatchNorm2d(32*self.heads),
             nn.Dropout(0.1),
             SPD_union(32*self.heads, 32*self.heads, self.heads)
+            # SPD_union_1H(32*self.heads, 32*self.heads, self.heads)
             # nn.AdaptiveAvgPool2d((1,1)),
         )
         
+        self.linear1 = nn.Linear(16**2*self.heads,512)     #SPD
+        # self.linear1 = nn.Linear(32*self.heads,512)      # NonSPD
+
         # self.linear1 = nn.Linear(32*self.heads, 1)
-        self.linear1 = nn.Linear(16**2*self.heads,512)   
-        # self.linear1 = nn.Linear(32*self.heads,512)        
         # self.linear2 = nn.Linear(128,1) 
 
     def forward(self, x):

@@ -1,11 +1,5 @@
 # -*- coding: UTF-8 -*-
-'''
-@Project : ProPos 
-@File    : __init__.py
-@Author  : Zhizhong Huang from Fudan University
-@Homepage: https://hzzone.github.io/
-@Date    : 2022/10/19 9:25 PM 
-'''
+
 
 from . import resnet, preact_resnet, spd_module
 

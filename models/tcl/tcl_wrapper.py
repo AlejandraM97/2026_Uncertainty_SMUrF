@@ -1,8 +1,24 @@
 import os
+import numpy as np
 from networkx import radius
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+def mixup_original_ver(input, seg, alpha=1.0): # _original_ver
+    bs = input.size(0)
+    randind = torch.randperm(bs).to(input.device)
+    # beta = torch.distributions.beta.Beta(alpha, alpha)
+    # lam = beta.sample([bs]).to(input.device)
+    lam = np.random.beta(alpha, alpha)
+    lam = torch.ones_like(randind).float() * lam
+    lam = torch.max(lam, 1. - lam)
+    lam_expanded = lam.view([-1] + [1] * (input.dim() - 1))
+    input = lam_expanded * input + (1. - lam_expanded) * input[randind]
+    # np.save(os.path.join("/data/arumota/TCL/test_mixup/mixup_input.npy"), input.cpu())
+    # np.save(os.path.join("/data/arumota/TCL/test_mixup/randind.npy"), randind.cpu())
+    # np.save(os.path.join("/data/arumota/TCL/test_mixup/lam.npy"), lam.unsqueeze(1).cpu())
+    return input, randind, lam.unsqueeze(1)
 
 def mixup_segmentation(input, seg, alpha=1.0):
     bs = input.size(0)
@@ -287,14 +303,14 @@ class Wrapper(nn.Module):
             cls_loss1 = (F.cross_entropy(q_logits1, labels) + \
                         F.cross_entropy(q_logits2, labels))  
                         # (TV(q_logits1, labels) + TV(q_logits2, labels))
-            cls_loss2 = (CE(mix_logits, targets_mix_noise)) + (TV(mix_logits, targets_mix_noise))
-            align_loss = (CE(align_logits, targets_mix_noise)) + (TV(align_logits, targets_mix_noise))
+            cls_loss2 = (CE(mix_logits, targets_mix_noise)) #+ (TV(mix_logits, targets_mix_noise))
+            align_loss = (CE(align_logits, targets_mix_noise)) #+ (TV(align_logits, targets_mix_noise))
         else:
-            align_loss = (CE(align_logits, targets_mix_corrected)) + (TV(align_logits, targets_mix_corrected))
+            align_loss = (CE(align_logits, targets_mix_corrected)) #+ (TV(align_logits, targets_mix_corrected))
             cls_loss1 = (CE(q_logits1, targets_corrected1) + \
                         CE(q_logits2, targets_corrected2)) #+ \
                         # (TV(q_logits1, targets_corrected1) + TV(q_logits2, targets_corrected2))
-            cls_loss2 = (CE(mix_logits, targets_mix_corrected)) + (TV(mix_logits, targets_mix_corrected))
+            cls_loss2 = (CE(mix_logits, targets_mix_corrected)) #+ (TV(mix_logits, targets_mix_corrected))
 
         return cls_loss1, cls_loss2, align_loss
 
