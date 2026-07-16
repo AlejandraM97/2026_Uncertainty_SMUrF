@@ -8,8 +8,11 @@ import numpy as np
 import torch.nn as nn
 import torch.distributed as dist
 
-from models.basic_template_nodules_SPD_CL_Seg_Dilat import TrainTask
-from models.basic_template_nodules_SPD_CL_Seg_Dilat import LungNoduleDataset
+from models.basic_template_nodules_SPD_MorphM_GuidedTest import TrainTask
+from models.basic_template_nodules_SPD_MorphM_GuidedTest import LungNoduleDataset
+
+# from models.basic_template_nodules_SPD_CL_Seg_Dilat import TrainTask
+# from models.basic_template_nodules_SPD_CL_Seg_Dilat import LungNoduleDataset
 # from models.basic_template_nodules_ResNet_CL_Seg_Dilat import TrainTask
 # from models.basic_template_nodules_ResNet_CL_Seg_Dilat import LungNoduleDataset
 
@@ -95,6 +98,10 @@ class TCL(TrainTask):
                opt.ent_loss_weight * ent_loss + \
                opt.ne_loss_weight * ne_loss + \
                opt.align_loss_weight * align_loss
+        # 1. Class loss
+        # 2. Mixup class loss, 
+        # 3. Regularization term (ent_loss_, ne_loss),
+        # 4. Align loss (mixup)
         loss.backward()
         self.optimizer.step()
         self.logger.msg([contrastive_loss, cls_loss1, cls_loss2, ent_loss, ne_loss, align_loss], n_iter)
@@ -209,14 +216,16 @@ class TCL(TrainTask):
         context_noise_auc = roc_auc_score(is_clean, confidence.cpu().numpy())
 
         import os
-        noise = '0.5'
-        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_clean_labels.npy"), clean_labels.cpu())
-        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_confidence.npy"), confidence.cpu())
-        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_test_labels.npy"), test_labels.cpu())
-        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_test_cluster_labels.npy"), test_cluster_labels.cpu())
-        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_cluster_labels.npy"), cluster_labels.cpu())
-        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "_test_cluster_labels_argmax.npy"), torch.argmax(test_cluster_labels, dim=1).double().mean().cpu())
-        np.save(os.path.join("/data/arumota/2026_Uncertainty_SMUrF/test_labels_" + noise,  str(n_iter) + "test_features.npy"), test_features.cpu())
+        noise = '0.1'
+        test_noise_it = '0.6'
+
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_clean_labels.npy"), clean_labels.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_confidence.npy"), confidence.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_test_labels.npy"), test_labels.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_test_cluster_labels.npy"), test_cluster_labels.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_cluster_labels.npy"), cluster_labels.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_test_cluster_labels_argmax.npy"), torch.argmax(test_cluster_labels, dim=1).double().mean().cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "test_features.npy"), test_features.cpu())
 
         self.logger.msg([estimated_noise_ratio, noise_accuracy,
                          context_noise_auc, train_acc, test_acc, knn_acc], n_iter)

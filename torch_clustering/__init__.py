@@ -1,11 +1,4 @@
 # -*- coding: UTF-8 -*-
-'''
-@Project : torch_clustering 
-@File    : __init__.py
-@Author  : Zhizhong Huang from Fudan University
-@Homepage: https://hzzone.github.io/
-@Date    : 2022/10/19 12:21 PM 
-'''
 
 from .kmeans.kmeans import PyTorchKMeans
 from .faiss_kmeans import FaissKMeans

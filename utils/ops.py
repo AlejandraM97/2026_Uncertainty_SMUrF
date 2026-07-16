@@ -1,11 +1,5 @@
 # -*- coding: UTF-8 -*-
-'''
-@Project : ProPos 
-@File    : ops.py
-@Author  : Zhizhong Huang from Fudan University
-@Homepage: https://hzzone.github.io/
-@Date    : 2022/10/19 8:43 PM 
-'''
+
 import math
 
 from torch import nn

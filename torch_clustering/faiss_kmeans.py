@@ -1,11 +1,5 @@
 # -*- coding: UTF-8 -*-
-'''
-@Project : torch_clustering 
-@File    : faiss_kmeans.py
-@Author  : Zhizhong Huang from Fudan University
-@Homepage: https://hzzone.github.io/
-@Date    : 2022/10/19 12:22 PM 
-'''
+
 
 import numpy as np
 import torch

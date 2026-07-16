@@ -1,19 +1,11 @@
 # -*- coding: UTF-8 -*-
-'''
-@Project : ProPos 
-@File    : __init__.py
-@Author  : Zhizhong Huang from Fudan University
-@Homepage: https://hzzone.github.io/
-@Date    : 2022/10/19 9:22 PM 
-'''
-
 
 from torchvision import transforms
 from PIL import Image
 import torch
 import torch.nn.functional as F
 import numpy as np
-from munkres import Munkres
+# from munkres import Munkres
 from sklearn import metrics
 import warnings
 import matplotlib.pyplot as plt

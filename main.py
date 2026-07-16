@@ -4,6 +4,7 @@
 import os
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+os.environ["TORCH_USE_CUDA_DSA"] = "1"
 
 import torch
 import torch.distributed as dist
@@ -17,8 +18,9 @@ from datetime import datetime
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
-from models.basic_template_nodules_SPD_CL_Seg_Dilat import TrainTask
-# # from models.basic_template_nodules_ResNet_CL_Seg_Dilat import TrainTask
+from models.basic_template_nodules_SPD_MorphM_GuidedTest import TrainTask
+# from models.basic_template_nodules_SPD_CL_Seg_Dilat import TrainTask
+# from models.basic_template_nodules_ResNet_CL_Seg_Dilat import TrainTask
 
 
 from models import model_dict

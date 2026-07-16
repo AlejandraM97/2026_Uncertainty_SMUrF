@@ -1,11 +1,5 @@
 # -*- coding: UTF-8 -*-
-'''
-@Project : torch_clustering 
-@File    : __base__.py
-@Author  : Zhizhong Huang from Fudan University
-@Homepage: https://hzzone.github.io/
-@Date    : 2022/10/19 12:20 PM 
-'''
+
 
 import torch
 import torch.nn.functional as F

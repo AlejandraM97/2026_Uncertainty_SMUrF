@@ -81,7 +81,7 @@ def mixup(input, seg, alpha=1.0): #_sobel_SPD
     return input, randind, lam.unsqueeze(1)
 
 
-def mixup_sobel_ResNet(input, seg, alpha=1.0):
+def mixup_sobel_ResNet(input, seg, alpha=1.0): #_sobel_ResNet
     bs = input.size(0)
     randind = torch.randperm(bs).to(input.device)
     # beta = torch.distributions.beta.Beta(alpha, alpha)
@@ -118,7 +118,7 @@ def mixup_sobel_ResNet(input, seg, alpha=1.0):
     return input, randind, lam.unsqueeze(1)
 
 
-def mixup_morph_spd(input, seg, alpha=1.0):
+def mixup_morph_spd(input, seg, alpha=1.0): #_morph_spd
     from skimage import morphology
     bs = input.size(0)
     randind = torch.randperm(bs).to(input.device)
