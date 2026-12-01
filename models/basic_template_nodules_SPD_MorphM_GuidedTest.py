@@ -16,6 +16,7 @@ import tqdm
 from skimage.transform import resize
 import pandas as pd
 from sklearn import metrics
+from sklearn.mixture import GaussianMixture
 from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
 
@@ -318,7 +319,7 @@ class LungNoduleDataset(Dataset):
             seg_views = [s.unsqueeze(0) if torch.is_tensor(s) and s.dim() == 2 else s for s in seg_views]
 
             # print("VIEWSSS:", views.shape)
-            # En TCL se esperan 3 vistas durante entrenamiento: [weak, aug1, aug2]
+            # En SMUrF se esperan 3 vistas durante entrenamiento: [weak, aug1, aug2]
             if is_train:
                 if not (isinstance(views, (list, tuple)) and len(views) == 3):
                     raise ValueError("En modo train, el transform debe devolver una lista/tupla de 3 tensores: [im_w, im_q, im_k].")
@@ -421,11 +422,42 @@ class TrainTask(object):
         parser.add_argument('--test_resized_crop', action='store_true', help='imagenet test transform')
         parser.add_argument('--resized_crop_scale', type=np.double, help='randomresizedcrop scale', default=0.08)
         parser.add_argument('--guided_test', action='store_true', help='enable guided-label test pipeline')
-        parser.add_argument('--r_test', type=np.double, default=0.6, help='ratio of guided labels corrupted during test')
+        parser.add_argument('--guided_test_only', action='store_true',
+                            help='load a saved checkpoint, run only the guided test, and exit')
+        parser.add_argument('--train_noise', type=np.double, default=0.1,
+                            help='synthetic label-noise ratio used in the training split')
+        parser.add_argument('--r_test', type=np.double, default=0.4, help='ratio of guided labels corrupted during test')
         parser.add_argument('--test_noise_seed', type=int, default=42, help='seed for guided test corruption')
         parser.add_argument('--theta_d', type=np.double, default=0.7, help='decision threshold for accepting guided labels')
-        parser.add_argument('--guidance_weight', type=np.double, default=0.5, help='weighted guided fusion coefficient')
-        parser.add_argument('--guided_decision_mode', type=str, default='weighted', choices=['strict', 'weighted'], help='final guided decision mode')
+        parser.add_argument('--guidance_weight', type=np.double, default=0.3, help='weighted guided fusion coefficient')
+        parser.add_argument(
+            '--gmm_clean_threshold',
+            type=np.double,
+            default=0.5,
+            help='posterior P(clean|loss) threshold used by the hard GMM consensus'
+        )
+        parser.add_argument(
+            '--gmm_reg_covar',
+            type=np.double,
+            default=1e-6,
+            help='regularization added to the covariance of each train GMM component'
+        )
+        parser.add_argument(
+            '--gmm_n_init',
+            type=int,
+            default=10,
+            help='number of initializations used to fit each class-wise train GMM'
+        )
+        parser.add_argument(
+            '--guided_decision_mode',
+            type=str,
+            default='weighted',
+            choices=['strict', 'weighted', 'gmm_strict', 'gmm_adaptive'],
+            help='final guided decision mode; all alternatives are still exported to CSV'
+        )
+        parser.add_argument('--guided_export_root', type=str,
+                            default='/Data/arumota/2026_Uncertainty_SMUrF',
+                            help='root directory used to save guided-test CSV folders')
 
         parser.add_argument('--model_name', type=str, help='the type of method', default='supcon')
         parser.add_argument('--use_gaussian_blur', help='use_gaussian_blur', action='store_true')
@@ -452,17 +484,29 @@ class TrainTask(object):
                      train=False,
                      memory=False,
                      data_resample=False,
-                     label_file=None):
+                     label_file=None,
+                     guided_test_override=None):
 
         opt = self.opt
         data_root = opt.data_folder
-        guided_test = bool(getattr(opt, 'guided_test', False)) and (not train) and (not memory)
+
+        if guided_test_override is None:
+            guided_test = bool(getattr(opt, 'guided_test', False)) and (not train) and (not memory)
+        else:
+            guided_test = bool(guided_test_override) and (not train) and (not memory)
+
+        train_noise = float(getattr(opt, 'train_noise', 0.1))
         r_test = float(getattr(opt, 'r_test', 0.0))
         test_noise_seed = int(getattr(opt, 'test_noise_seed', 0))
 
+        if not 0.0 <= train_noise <= 1.0:
+            raise ValueError(f'train_noise must be in [0, 1], got {train_noise}')
+        if not 0.0 <= r_test <= 1.0:
+            raise ValueError(f'r_test must be in [0, 1], got {r_test}')
+
         if(train == True):
             dataset = LungNoduleDataset(data_root, transform=transform, train=train,
-                            type_dataset='noisy', noise_ratio=0.1, noise_seed=42,
+                            type_dataset='noisy', noise_ratio=train_noise, noise_seed=42,
                             guided_test=False, r_test=0.0, test_noise_seed=0)
 
         else:
@@ -491,7 +535,7 @@ class TrainTask(object):
             labels = dataset.get_labels_array(split='train' if train else 'test')
 
         # Igual que en el template original: en el loader de TRAIN (pero no en memory) necesitamos devolver índices
-        # para que TCL pueda mantener pseudo-labels por muestra.
+        # para que SMUrF pueda mantener pseudo-labels por muestra.
         with_indices = train and (not memory)
         if with_indices:
             dataset = dataset_with_indices(dataset)
@@ -722,6 +766,8 @@ class TrainTask(object):
         if 'imagenet' in opt.dataset:
             if not opt.test_resized_crop:
                 warnings.warn('ImageNet should center crop during testing...')
+        # Keep the original test loader strictly model-only. SMUrF.evaluate() expects
+        # batches with the original two-item structure: (image, clean_label).
         test_loader = self.build_dataloader(opt.dataset,
                                             test_transform,
                                             train=False,
@@ -729,7 +775,22 @@ class TrainTask(object):
                                             shuffle=False,
                                             memory=False,
                                             drop_last=False,
-                                            batch_size=opt.batch_size)[0]
+                                            batch_size=opt.batch_size,
+                                            guided_test_override=False)[0]
+
+        # Build a second loader only for the guided-label test. This prevents the
+        # guided metadata from changing SMUrF's pseudo-labeling/evaluation pipeline.
+        guided_test_loader = None
+        if bool(getattr(opt, 'guided_test', False)):
+            guided_test_loader = self.build_dataloader(opt.dataset,
+                                                       test_transform,
+                                                       train=False,
+                                                       sampler=True,
+                                                       shuffle=False,
+                                                       memory=False,
+                                                       drop_last=False,
+                                                       batch_size=opt.batch_size,
+                                                       guided_test_override=True)[0]
 
         # Test test loader
         print("DEBUG build_dataloader test: dataset length:", len(test_loader))
@@ -769,6 +830,7 @@ class TrainTask(object):
        
 
         self.test_loader = test_loader
+        self.guided_test_loader = guided_test_loader
         self.memory_loader = memory_loader
         self.train_loader = train_loader
         self.sampler = sampler
@@ -788,12 +850,66 @@ class TrainTask(object):
 
         self.logger.msg_str('load {} images...'.format(self.num_samples))
 
+    @staticmethod
+    def _ratio_tag(value):
+        value = float(value)
+        return f'{value:g}'
+
+    def _set_guided_test_modules(self):
+        if not hasattr(self, 'tcl'):
+            raise AttributeError(
+                'The guided test expects the SMUrF/SMUrF wrapper in self.tcl.'
+            )
+
+        model = self.tcl.module if hasattr(self.tcl, 'module') else self.tcl
+
+        if (
+            not hasattr(model, 'encoder_q')
+            or not hasattr(model, 'classifier_q')
+            or not hasattr(model, 'projector_q')
+        ):
+            raise AttributeError(
+                'The loaded SMUrF model must expose encoder_q, '
+                'classifier_q, and projector_q.'
+            )
+
+        self.feature_extractor = model.encoder_q
+        self.classifier = model.classifier_q
+        self.projector = model.projector_q
+
+    def _run_guided_test(self, n_iter):
+        self._set_guided_test_modules()
+        # Call TrainTask.test directly so SMUrF.test() may remain unchanged.
+        return TrainTask.test(self, n_iter)
+
     def fit(self):
         opt = self.opt
         if opt.resume_epoch > 0:
             self.logger.load_checkpoints(opt.resume_epoch)
 
         n_iter = self.iter_per_epoch * opt.resume_epoch + 1
+
+        if bool(getattr(opt, 'guided_test_only', False)):
+            if not bool(getattr(opt, 'guided_test', False)):
+                raise ValueError('guided_test_only=True requires guided_test=True')
+            if int(opt.resume_epoch) <= 0:
+                raise ValueError(
+                    'guided_test_only=True requires resume_epoch > 0 so a saved checkpoint can be loaded'
+                )
+
+            self.cur_epoch = int(opt.resume_epoch)
+            print('\n' + '=' * 80)
+            print('SMUrF GUIDED-TEST-ONLY MODE')
+            print(f'Resume run:       {opt.resume_name}')
+            print(f'Checkpoint epoch: {self.cur_epoch}')
+            print(f'Train noise:      {float(getattr(opt, "train_noise", 0.1))}')
+            print(f'Test noise:       {float(getattr(opt, "r_test", 0.0))}')
+            print('=' * 80 + '\n')
+
+            self._run_guided_test(n_iter)
+            torch.cuda.empty_cache()
+            return
+
         self.cur_epoch = int(opt.resume_epoch + 1)
         # training routine
         self.progress_bar = tqdm.tqdm(total=self.iter_per_epoch * opt.epochs, disable=not self.verbose, initial=n_iter)
@@ -825,7 +941,10 @@ class TrainTask(object):
                 self.psedo_labeling(n_iter)
 
             if (self.cur_epoch % opt.test_freq == 0) or apply_kmeans:
-                self.test(n_iter)
+                if bool(getattr(opt, 'guided_test', False)):
+                    self._run_guided_test(n_iter)
+                else:
+                    self.test(n_iter)
                 torch.cuda.empty_cache()
 
             self.cur_epoch += 1
@@ -836,6 +955,327 @@ class TrainTask(object):
     def set_model(opt):
         pass
 
+
+    @torch.no_grad()
+    def fit_and_export_train_gmm(self, export_dir, epoch):
+        """
+        Fit a class-wise two-component GMM using the TRAIN/MEMORY split at
+        the current checkpoint.
+
+        The scalar modeled by the GMM follows the same construction used by
+        the TCL/SMUrF noise detector:
+
+            context centers = soft_assignments.T @ normalized_features
+            context probability = softmax(feature @ center.T / temperature)
+            loss_i = -P(context = observed_train_label_i | x_i)
+
+        The loss is min-max normalized using TRAIN statistics. For each
+        observed class, the lower-mean Gaussian is defined as the clean
+        component and the higher-mean Gaussian as the noisy component.
+        """
+
+        encoder = getattr(self, 'feature_extractor', None)
+        classifier = getattr(self, 'classifier', None)
+
+        if encoder is None or classifier is None:
+            raise AttributeError(
+                'fit_and_export_train_gmm requires feature_extractor and classifier.'
+            )
+
+        os.makedirs(export_dir, exist_ok=True)
+
+        encoder.eval()
+        classifier.eval()
+
+        projector = getattr(self, 'projector', None)
+        if projector is None:
+            raise AttributeError(
+                'fit_and_export_train_gmm requires projector_q so the '
+                'GMM uses the same projected representation as TCL.noise_detect.'
+            )
+
+        projector.eval()
+
+        local_projected_features = []
+        local_soft_assignments = []
+        local_observed_labels = []
+
+        for inputs in tqdm.tqdm(
+            self.memory_loader,
+            desc='Extract train representations for GMM',
+            disable=not self.verbose,
+        ):
+            images, batch_labels = convert_to_cuda(
+                inputs
+            )
+
+            encoder_outputs = encoder(
+                images.double()
+            )
+            classifier_logits = classifier(
+                encoder_outputs
+            )
+            projected_features = F.normalize(
+                projector(encoder_outputs),
+                dim=1,
+            )
+
+            local_projected_features.append(
+                projected_features
+            )
+            local_soft_assignments.append(
+                torch.softmax(
+                    classifier_logits,
+                    dim=1,
+                )
+            )
+            local_observed_labels.append(
+                batch_labels.long()
+            )
+
+        projected_features = torch.cat(
+            local_projected_features,
+            dim=0,
+        )
+        train_soft_assignments = torch.cat(
+            local_soft_assignments,
+            dim=0,
+        )
+        memory_labels = torch.cat(
+            local_observed_labels,
+            dim=0,
+        ).reshape(-1)
+
+        # With one GPU this is already the complete memory split. The current
+        # experiments use nproc_per_node=1. A clear error is preferable to
+        # silently fitting a rank-local GMM in a multi-rank run.
+        if (
+            dist.is_initialized()
+            and dist.get_world_size() > 1
+        ):
+            raise RuntimeError(
+                'Train GMM export currently requires one distributed rank. '
+                'Run guided_test_only with --nproc_per_node=1.'
+            )
+
+        device = projected_features.device
+
+        if projected_features.ndim != 2:
+            raise ValueError(
+                'The GMM reliability model expects a 2-D projected feature '
+                f'matrix, but received shape {tuple(projected_features.shape)}.'
+            )
+
+        if len(projected_features) != len(memory_labels):
+            raise ValueError(
+                'The number of train projected features and train labels '
+                'does not match.'
+            )
+
+        if train_soft_assignments.shape[1] != int(self.num_cluster):
+            raise ValueError(
+                'Classifier output size and num_cluster differ: '
+                f'{train_soft_assignments.shape[1]} vs {self.num_cluster}.'
+            )
+
+        centers = F.normalize(
+            train_soft_assignments.T.mm(
+                projected_features
+            ),
+            dim=1,
+        )
+
+        temperature = float(
+            getattr(self.opt, 'temp', 1.0)
+        )
+        if temperature <= 0:
+            raise ValueError(
+                f'The GMM context temperature must be positive, got {temperature}.'
+            )
+
+        context_logits = (
+            projected_features.mm(centers.T)
+            / temperature
+        )
+        context_assignments = torch.softmax(
+            context_logits,
+            dim=1,
+        )
+
+        sample_indices = torch.arange(
+            memory_labels.size(0),
+            device=device,
+        )
+        raw_losses_tensor = -context_assignments[
+            sample_indices,
+            memory_labels,
+        ]
+
+        raw_losses = (
+            raw_losses_tensor
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float64)
+        )
+
+        observed_labels = (
+            memory_labels
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.int64)
+        )
+
+        loss_min = float(raw_losses.min())
+        loss_max = float(raw_losses.max())
+        loss_range = max(loss_max - loss_min, 1e-12)
+
+        normalized_losses = (
+            raw_losses - loss_min
+        ) / loss_range
+
+        number_of_classes = int(self.num_cluster)
+        means = np.full(
+            (number_of_classes, 2),
+            np.nan,
+            dtype=np.float64,
+        )
+        variances = np.full_like(means, np.nan)
+        weights = np.full_like(means, np.nan)
+        clean_component = np.full(
+            number_of_classes,
+            -1,
+            dtype=np.int64,
+        )
+        noisy_component = np.full(
+            number_of_classes,
+            -1,
+            dtype=np.int64,
+        )
+        class_counts = np.zeros(
+            number_of_classes,
+            dtype=np.int64,
+        )
+        train_clean_probability = np.full(
+            len(normalized_losses),
+            np.nan,
+            dtype=np.float64,
+        )
+        train_component_assignment = np.full(
+            len(normalized_losses),
+            -1,
+            dtype=np.int64,
+        )
+
+        reg_covar = float(
+            getattr(self.opt, 'gmm_reg_covar', 1e-6)
+        )
+        n_init = int(
+            getattr(self.opt, 'gmm_n_init', 10)
+        )
+
+        for class_value in range(number_of_classes):
+            class_mask = observed_labels == class_value
+            class_losses = normalized_losses[
+                class_mask
+            ].reshape(-1, 1)
+            class_counts[class_value] = int(
+                class_mask.sum()
+            )
+
+            if len(class_losses) < 2:
+                raise ValueError(
+                    f'Class {class_value} contains fewer than two train samples; '
+                    'a two-component GMM cannot be fitted.'
+                )
+
+            gm = GaussianMixture(
+                n_components=2,
+                covariance_type='full',
+                random_state=0,
+                reg_covar=reg_covar,
+                n_init=n_init,
+            )
+            gm.fit(class_losses)
+
+            class_means = gm.means_.reshape(-1)
+            class_variances = (
+                gm.covariances_
+                .reshape(2, -1)[:, 0]
+            )
+            class_weights = gm.weights_.reshape(-1)
+
+            clean_index = int(
+                np.argmin(class_means)
+            )
+            noisy_index = int(
+                np.argmax(class_means)
+            )
+
+            class_posteriors = gm.predict_proba(
+                class_losses
+            )
+
+            means[class_value] = class_means
+            variances[class_value] = class_variances
+            weights[class_value] = class_weights
+            clean_component[class_value] = clean_index
+            noisy_component[class_value] = noisy_index
+            train_clean_probability[class_mask] = (
+                class_posteriors[:, clean_index]
+            )
+            train_component_assignment[class_mask] = (
+                class_posteriors.argmax(axis=1)
+            )
+
+        parameter_path = osp.join(
+            export_dir,
+            f'gmm_train_parameters_epoch{int(epoch)}.npz'
+        )
+
+        parameter_payload = {
+            'format_version': np.asarray([1], dtype=np.int64),
+            'epoch': np.asarray([int(epoch)], dtype=np.int64),
+            'means': means,
+            'variances': variances,
+            'weights': weights,
+            'clean_component': clean_component,
+            'noisy_component': noisy_component,
+            'loss_min': np.asarray([loss_min], dtype=np.float64),
+            'loss_max': np.asarray([loss_max], dtype=np.float64),
+            'centers': (
+                centers.detach().cpu().numpy().astype(np.float64)
+            ),
+            'temperature': np.asarray(
+                [temperature],
+                dtype=np.float64,
+            ),
+            'class_counts': class_counts,
+            # Extra audit arrays used by the notebook.
+            'train_raw_losses': raw_losses,
+            'train_normalized_losses': normalized_losses,
+            'train_observed_labels': observed_labels,
+            'train_clean_probability': train_clean_probability,
+            'train_component_assignment': train_component_assignment,
+        }
+
+        np.savez(
+            parameter_path,
+            **parameter_payload,
+        )
+
+        print('\n[SMUrF GMM] Train reliability parameters saved:')
+        print(osp.abspath(parameter_path))
+        print('[SMUrF GMM] means:\n', means)
+        print('[SMUrF GMM] standard deviations:\n', np.sqrt(variances))
+        print('[SMUrF GMM] weights:\n', weights)
+        print('[SMUrF GMM] clean components:', clean_component)
+        print('[SMUrF GMM] noisy components:', noisy_component)
+
+        parameter_payload['parameter_path'] = parameter_path
+        return parameter_payload
+
     @torch.no_grad()
     def test(self, n_iter):
         opt = self.opt
@@ -845,11 +1285,50 @@ class TrainTask(object):
         if bool(getattr(opt, 'guided_test', False)):
             encoder = getattr(self, 'feature_extractor', None)
             classifier = getattr(self, 'classifier', None)
-            if encoder is None or classifier is None:
-                raise AttributeError('guided_test requires both feature_extractor and classifier to be set on TrainTask')
+            projector = getattr(self, 'projector', None)
+            if (
+                encoder is None
+                or classifier is None
+                or projector is None
+            ):
+                raise AttributeError(
+                    'guided_test requires feature_extractor, classifier, '
+                    'and projector to be set on TrainTask'
+                )
 
-            export_dir = osp.join('./ckpt', getattr(opt, 'run_name', 'guided_test'), 'guided_test_results')
-            results = test_with_weighted_guidance(self.test_loader, encoder, classifier, n_iter, opt, export_dir=export_dir)
+            guided_loader = getattr(self, 'guided_test_loader', None)
+            if guided_loader is None:
+                raise AttributeError(
+                    'guided_test=True requires self.guided_test_loader to be constructed in set_loader()'
+                )
+
+            train_noise = float(getattr(opt, 'train_noise', 0.1))
+            r_test = float(getattr(opt, 'r_test', 0.0))
+            export_root = str(getattr(
+                opt,
+                'guided_export_root',
+                '/Data/arumota/2026_Uncertainty_SMUrF'
+            ))
+            export_dir = osp.join(
+                export_root,
+                f'test_labels_TR{self._ratio_tag(train_noise)}_TES{self._ratio_tag(r_test)}'
+            )
+
+            gmm_parameters = self.fit_and_export_train_gmm(
+                export_dir=export_dir,
+                epoch=int(self.cur_epoch),
+            )
+
+            results = test_with_weighted_guidance(
+                guided_loader,
+                encoder,
+                classifier,
+                int(self.cur_epoch),
+                opt,
+                export_dir=export_dir,
+                gmm_parameters=gmm_parameters,
+                projector=projector,
+            )
             self.logger.msg([results['selected_final_acc']], n_iter)
             return
 
@@ -1007,163 +1486,791 @@ def _safe_specificity(y_true, y_pred):
     return float(cm[0, 0] / denom) if denom > 0 else 0.0
 
 
-def test_with_weighted_guidance(testloader, encoder, classifier, epoch, opt, export_dir=None):
+
+def _gmm_test_reliability(
+    projected_features,
+    guided_label,
+    model_prediction,
+    malignant_probability,
+    gmm_parameters,
+    clean_threshold,
+):
+    """
+    Apply the TRAIN-fitted class-wise GMM to a test batch.
+
+    Each test sample is evaluated only under the GMM associated with its
+    current guided class. The posterior probability of the lower-mean
+    component is interpreted as P(clean | normalized disagreement loss).
+    """
+
+    if gmm_parameters is None:
+        raise ValueError(
+            'gmm_parameters are required for GMM-guided test consensus.'
+        )
+
+    device = projected_features.device
+    dtype = projected_features.dtype
+
+    centers = torch.as_tensor(
+        gmm_parameters['centers'],
+        device=device,
+        dtype=dtype,
+    )
+    means = torch.as_tensor(
+        gmm_parameters['means'],
+        device=device,
+        dtype=dtype,
+    )
+    variances = torch.as_tensor(
+        gmm_parameters['variances'],
+        device=device,
+        dtype=dtype,
+    ).clamp_min(1e-12)
+    weights = torch.as_tensor(
+        gmm_parameters['weights'],
+        device=device,
+        dtype=dtype,
+    ).clamp_min(1e-12)
+    clean_component = torch.as_tensor(
+        gmm_parameters['clean_component'],
+        device=device,
+        dtype=torch.long,
+    )
+    noisy_component = torch.as_tensor(
+        gmm_parameters['noisy_component'],
+        device=device,
+        dtype=torch.long,
+    )
+
+    temperature = float(
+        np.asarray(
+            gmm_parameters['temperature']
+        ).reshape(-1)[0]
+    )
+    loss_min = float(
+        np.asarray(
+            gmm_parameters['loss_min']
+        ).reshape(-1)[0]
+    )
+    loss_max = float(
+        np.asarray(
+            gmm_parameters['loss_max']
+        ).reshape(-1)[0]
+    )
+    loss_range = max(loss_max - loss_min, 1e-12)
+
+    normalized_features = F.normalize(
+        projected_features,
+        dim=1,
+    )
+    context_assignments = torch.softmax(
+        normalized_features.mm(centers.T)
+        / temperature,
+        dim=1,
+    )
+
+    batch_indices = torch.arange(
+        guided_label.size(0),
+        device=device,
+    )
+    raw_loss = -context_assignments[
+        batch_indices,
+        guided_label,
+    ]
+    normalized_loss = (
+        raw_loss - loss_min
+    ) / loss_range
+
+    sample_means = means[guided_label]
+    sample_variances = variances[guided_label]
+    sample_weights = weights[guided_label]
+
+    value = normalized_loss.unsqueeze(1)
+    log_component_density = (
+        torch.log(sample_weights)
+        - 0.5 * torch.log(
+            2.0
+            * torch.tensor(
+                np.pi,
+                device=device,
+                dtype=dtype,
+            )
+            * sample_variances
+        )
+        - 0.5
+        * (
+            (value - sample_means) ** 2
+            / sample_variances
+        )
+    )
+
+    posterior = torch.softmax(
+        log_component_density,
+        dim=1,
+    )
+
+    sample_clean_component = clean_component[
+        guided_label
+    ]
+    sample_noisy_component = noisy_component[
+        guided_label
+    ]
+
+    gmm_clean_probability = posterior.gather(
+        1,
+        sample_clean_component.unsqueeze(1),
+    ).squeeze(1)
+    gmm_noise_probability = posterior.gather(
+        1,
+        sample_noisy_component.unsqueeze(1),
+    ).squeeze(1)
+
+    component_density = torch.exp(
+        log_component_density
+    )
+    gmm_clean_density = component_density.gather(
+        1,
+        sample_clean_component.unsqueeze(1),
+    ).squeeze(1)
+    gmm_noisy_density = component_density.gather(
+        1,
+        sample_noisy_component.unsqueeze(1),
+    ).squeeze(1)
+
+    assigned_raw_component = posterior.argmax(
+        dim=1
+    )
+    assigned_clean = (
+        assigned_raw_component
+        == sample_clean_component
+    )
+
+    # Hard/strict reliability consensus.
+    retain_guidance = (
+        gmm_clean_probability
+        >= float(clean_threshold)
+    )
+    final_prediction_gmm_strict = torch.where(
+        retain_guidance,
+        guided_label,
+        model_prediction,
+    )
+
+    # Adaptive probabilistic consensus.
+    adaptive_malignant_probability = (
+        gmm_clean_probability
+        * guided_label.float()
+        + (
+            1.0 - gmm_clean_probability
+        )
+        * malignant_probability
+    ).clamp(0.0, 1.0)
+
+    final_prediction_gmm_adaptive = (
+        adaptive_malignant_probability
+        >= 0.5
+    ).long()
+
+    return {
+        'gmm_raw_loss': raw_loss,
+        'gmm_normalized_loss': normalized_loss,
+        'gmm_loss_outside_train_range': (
+            (normalized_loss < 0.0)
+            | (normalized_loss > 1.0)
+        ),
+        'gmm_clean_probability': gmm_clean_probability,
+        'gmm_noise_probability': gmm_noise_probability,
+        'gmm_clean_density': gmm_clean_density,
+        'gmm_noisy_density': gmm_noisy_density,
+        'gmm_assigned_raw_component': assigned_raw_component,
+        'gmm_assigned_clean_component': assigned_clean,
+        'gmm_retain_guidance': retain_guidance,
+        'final_prediction_gmm_strict': final_prediction_gmm_strict,
+        'gmm_adaptive_weight': gmm_clean_probability,
+        'gmm_adaptive_malignant_probability': adaptive_malignant_probability,
+        'final_prediction_gmm_adaptive': final_prediction_gmm_adaptive,
+    }
+
+
+def test_with_weighted_guidance(
+    testloader,
+    encoder,
+    classifier,
+    epoch,
+    opt,
+    export_dir=None,
+    gmm_parameters=None,
+    projector=None,
+):
     encoder.eval()
     classifier.eval()
 
-    theta_d = float(getattr(opt, 'theta_d', 0.5))
-    guidance_weight = float(getattr(opt, 'guidance_weight', 0.5))
-    guided_decision_mode = str(getattr(opt, 'guided_decision_mode', 'strict')).lower()
-    r_test = float(getattr(opt, 'r_test', 0.0))
+    if projector is None:
+        raise ValueError(
+            'projector_q is required to apply the train-fitted GMM.'
+        )
+    projector.eval()
+
+    theta_d = float(
+        getattr(opt, 'theta_d', 0.5)
+    )
+    guidance_weight = float(
+        getattr(opt, 'guidance_weight', 0.5)
+    )
+    gmm_clean_threshold = float(
+        getattr(opt, 'gmm_clean_threshold', 0.5)
+    )
+    guided_decision_mode = str(
+        getattr(
+            opt,
+            'guided_decision_mode',
+            'weighted',
+        )
+    ).lower()
+    r_test = float(
+        getattr(opt, 'r_test', 0.0)
+    )
+
+    if not 0.0 <= gmm_clean_threshold <= 1.0:
+        raise ValueError(
+            'gmm_clean_threshold must be in [0, 1].'
+        )
 
     if export_dir is None:
-        export_dir = osp.join('./ckpt', getattr(opt, 'run_name', 'guided_test'), 'guided_test_results')
+        train_noise = float(
+            getattr(opt, 'train_noise', 0.1)
+        )
+        export_root = str(
+            getattr(
+                opt,
+                'guided_export_root',
+                '/Data/arumota/2026_Uncertainty_SMUrF',
+            )
+        )
+        export_dir = osp.join(
+            export_root,
+            f'test_labels_TR{train_noise:g}_TES{r_test:g}',
+        )
+
+    if gmm_parameters is None:
+        raise ValueError(
+            'The guided GMM pipeline requires train-fitted GMM parameters.'
+        )
 
     device = next(encoder.parameters()).device
     sample_rows = []
 
     with torch.no_grad():
-        for batch in tqdm.tqdm(testloader, desc='Test with Weighted Guidance'):
+        for batch in tqdm.tqdm(
+            testloader,
+            desc='Test with guided and GMM consensus',
+        ):
             if len(batch) == 5:
-                data, clean_label, guided_label, is_guided_label_noisy, sample_index = batch
+                (
+                    data,
+                    clean_label,
+                    guided_label,
+                    is_guided_label_noisy,
+                    sample_index,
+                ) = batch
             elif len(batch) == 4:
-                data, clean_label, guided_label, is_guided_label_noisy = batch
-                sample_index = torch.arange(clean_label.size(0), device=clean_label.device)
+                (
+                    data,
+                    clean_label,
+                    guided_label,
+                    is_guided_label_noisy,
+                ) = batch
+                sample_index = torch.arange(
+                    clean_label.size(0),
+                    device=clean_label.device,
+                )
             else:
-                raise ValueError('Guided test loader must return 4 or 5 items per batch')
+                raise ValueError(
+                    'Guided test loader must return 4 or 5 items per batch.'
+                )
 
             data = data.to(device)
             clean_label = clean_label.long().to(device)
             guided_label = guided_label.long().to(device)
-            is_guided_label_noisy = torch.as_tensor(is_guided_label_noisy, device=device)
-            sample_index = torch.as_tensor(sample_index, device=device)
+            is_guided_label_noisy = torch.as_tensor(
+                is_guided_label_noisy,
+                device=device,
+            )
+            sample_index = torch.as_tensor(
+                sample_index,
+                device=device,
+            )
 
-            logits = classifier(encoder(data))
-            probabilities = torch.softmax(logits, dim=1)
-            model_prediction = probabilities.argmax(dim=1)
+            encoder_features = encoder(data)
+            projected_features = F.normalize(
+                projector(encoder_features),
+                dim=1,
+            )
+            logits = classifier(
+                encoder_features
+            )
+            probabilities = torch.softmax(
+                logits,
+                dim=1,
+            )
+            model_prediction = probabilities.argmax(
+                dim=1
+            )
             malignant_probability = probabilities[:, 1]
             benign_probability = probabilities[:, 0]
 
-            guided_class_confidence = probabilities.gather(1, guided_label.view(-1, 1)).squeeze(1)
-            accept_guidance = guided_class_confidence > theta_d
-            final_prediction_strict = torch.where(accept_guidance, guided_label, model_prediction)
+            # Original two guided rules are retained for backward compatibility.
+            guided_class_confidence = probabilities.gather(
+                1,
+                guided_label.view(-1, 1),
+            ).squeeze(1)
+            accept_guidance = (
+                guided_class_confidence
+                > theta_d
+            )
+            final_prediction_strict = torch.where(
+                accept_guidance,
+                guided_label,
+                model_prediction,
+            )
 
             weighted_malignant_probability = (
-                guidance_weight * guided_label.float() + (1.0 - guidance_weight) * malignant_probability
+                guidance_weight
+                * guided_label.float()
+                + (
+                    1.0 - guidance_weight
+                )
+                * malignant_probability
             ).clamp(0.0, 1.0)
-            final_prediction_weighted = torch.floor(weighted_malignant_probability + 0.5).long()
+            final_prediction_weighted = (
+                weighted_malignant_probability
+                >= 0.5
+            ).long()
+
+            gmm_result = _gmm_test_reliability(
+                projected_features=projected_features,
+                guided_label=guided_label,
+                model_prediction=model_prediction,
+                malignant_probability=malignant_probability,
+                gmm_parameters=gmm_parameters,
+                clean_threshold=gmm_clean_threshold,
+            )
 
             if guided_decision_mode == 'strict':
-                final_prediction = final_prediction_strict
-                selected_score = malignant_probability
+                final_prediction = (
+                    final_prediction_strict
+                )
+                selected_score = (
+                    malignant_probability
+                )
             elif guided_decision_mode == 'weighted':
-                final_prediction = final_prediction_weighted
-                selected_score = weighted_malignant_probability
+                final_prediction = (
+                    final_prediction_weighted
+                )
+                selected_score = (
+                    weighted_malignant_probability
+                )
+            elif guided_decision_mode == 'gmm_strict':
+                final_prediction = gmm_result[
+                    'final_prediction_gmm_strict'
+                ]
+                # Hard GMM strict has no unique continuous malignancy score.
+                selected_score = (
+                    malignant_probability
+                )
+            elif guided_decision_mode == 'gmm_adaptive':
+                final_prediction = gmm_result[
+                    'final_prediction_gmm_adaptive'
+                ]
+                selected_score = gmm_result[
+                    'gmm_adaptive_malignant_probability'
+                ]
             else:
                 raise ValueError(
-                    f"Unsupported guided_decision_mode: {guided_decision_mode}. Expected 'strict' or 'weighted'."
+                    f'Unsupported guided_decision_mode: '
+                    f'{guided_decision_mode}.'
                 )
 
             for i in range(data.size(0)):
-                sample_rows.append({
-                    'sample_index': int(sample_index[i].item()),
-                    'clean_label': int(clean_label[i].item()),
-                    'guided_label': int(guided_label[i].item()),
-                    'is_guided_label_noisy': bool(is_guided_label_noisy[i].item()) if torch.is_tensor(is_guided_label_noisy) else bool(is_guided_label_noisy[i]),
-                    'model_probability_benign': float(benign_probability[i].item()),
-                    'model_probability_malignant': float(malignant_probability[i].item()),
-                    'model_prediction': int(model_prediction[i].item()),
-                    'guided_class_confidence': float(guided_class_confidence[i].item()),
-                    'theta_d': theta_d,
-                    'accept_guidance': bool(accept_guidance[i].item()),
-                    'guidance_weight': guidance_weight,
-                    'weighted_malignant_probability': float(weighted_malignant_probability[i].item()),
-                    'final_prediction_strict': int(final_prediction_strict[i].item()),
-                    'final_prediction_weighted': int(final_prediction_weighted[i].item()),
-                    'guided_decision_mode': guided_decision_mode,
-                    'final_prediction': int(final_prediction[i].item()),
-                    'selected_score': float(selected_score[i].item()),
-                })
+                assigned_component_name = (
+                    'clean'
+                    if bool(
+                        gmm_result[
+                            'gmm_assigned_clean_component'
+                        ][i].item()
+                    )
+                    else 'noisy'
+                )
+
+                sample_rows.append(
+                    {
+                        'sample_index': int(
+                            sample_index[i].item()
+                        ),
+                        'clean_label': int(
+                            clean_label[i].item()
+                        ),
+                        'guided_label': int(
+                            guided_label[i].item()
+                        ),
+                        'is_guided_label_noisy': bool(
+                            is_guided_label_noisy[i].item()
+                        ),
+                        'model_probability_benign': float(
+                            benign_probability[i].item()
+                        ),
+                        'model_probability_malignant': float(
+                            malignant_probability[i].item()
+                        ),
+                        'model_prediction': int(
+                            model_prediction[i].item()
+                        ),
+                        'guided_class_confidence': float(
+                            guided_class_confidence[i].item()
+                        ),
+                        'theta_d': theta_d,
+                        'accept_guidance': bool(
+                            accept_guidance[i].item()
+                        ),
+                        'guidance_weight': guidance_weight,
+                        'weighted_malignant_probability': float(
+                            weighted_malignant_probability[i].item()
+                        ),
+                        'final_prediction_strict': int(
+                            final_prediction_strict[i].item()
+                        ),
+                        'final_prediction_weighted': int(
+                            final_prediction_weighted[i].item()
+                        ),
+                        # GMM reliability information.
+                        'gmm_raw_loss': float(
+                            gmm_result[
+                                'gmm_raw_loss'
+                            ][i].item()
+                        ),
+                        'gmm_normalized_loss': float(
+                            gmm_result[
+                                'gmm_normalized_loss'
+                            ][i].item()
+                        ),
+                        'gmm_loss_outside_train_range': bool(
+                            gmm_result[
+                                'gmm_loss_outside_train_range'
+                            ][i].item()
+                        ),
+                        'gmm_clean_probability': float(
+                            gmm_result[
+                                'gmm_clean_probability'
+                            ][i].item()
+                        ),
+                        'gmm_noise_probability': float(
+                            gmm_result[
+                                'gmm_noise_probability'
+                            ][i].item()
+                        ),
+                        'gmm_clean_density': float(
+                            gmm_result[
+                                'gmm_clean_density'
+                            ][i].item()
+                        ),
+                        'gmm_noisy_density': float(
+                            gmm_result[
+                                'gmm_noisy_density'
+                            ][i].item()
+                        ),
+                        'gmm_assigned_raw_component': int(
+                            gmm_result[
+                                'gmm_assigned_raw_component'
+                            ][i].item()
+                        ),
+                        'gmm_assigned_component': (
+                            assigned_component_name
+                        ),
+                        'gmm_clean_threshold': (
+                            gmm_clean_threshold
+                        ),
+                        'gmm_retain_guidance': bool(
+                            gmm_result[
+                                'gmm_retain_guidance'
+                            ][i].item()
+                        ),
+                        'final_prediction_gmm_strict': int(
+                            gmm_result[
+                                'final_prediction_gmm_strict'
+                            ][i].item()
+                        ),
+                        'gmm_adaptive_weight': float(
+                            gmm_result[
+                                'gmm_adaptive_weight'
+                            ][i].item()
+                        ),
+                        'gmm_adaptive_malignant_probability': float(
+                            gmm_result[
+                                'gmm_adaptive_malignant_probability'
+                            ][i].item()
+                        ),
+                        'final_prediction_gmm_adaptive': int(
+                            gmm_result[
+                                'final_prediction_gmm_adaptive'
+                            ][i].item()
+                        ),
+                        'guided_decision_mode': (
+                            guided_decision_mode
+                        ),
+                        'final_prediction': int(
+                            final_prediction[i].item()
+                        ),
+                        'selected_score': float(
+                            selected_score[i].item()
+                        ),
+                    }
+                )
 
     df = pd.DataFrame(sample_rows)
-    y_true = df['clean_label'].to_numpy()
+    y_true = df['clean_label'].to_numpy(
+        dtype=int
+    )
 
-    def _metrics_for(pred_col, score_col=None):
-        y_pred = df[pred_col].to_numpy()
-        precision, recall, _, _ = metrics.precision_recall_fscore_support(y_true, y_pred, average='weighted', zero_division=0.0)
+    def _metrics_for(
+        pred_col,
+        score_col=None,
+    ):
+        y_pred = df[pred_col].to_numpy(
+            dtype=int
+        )
+        tn, fp, fn, tp = metrics.confusion_matrix(
+            y_true,
+            y_pred,
+            labels=[0, 1],
+        ).ravel()
+
         result = {
-            'accuracy': float(metrics.accuracy_score(y_true, y_pred)),
-            'precision': float(precision),
-            'recall': float(recall),
-            'f1': float(metrics.f1_score(y_true, y_pred, average='weighted', zero_division=0.0)),
-            'specificity': float(_safe_specificity(y_true, y_pred)),
-            'confusion_matrix': metrics.confusion_matrix(y_true, y_pred, labels=[0, 1]),
+            'accuracy': float(
+                metrics.accuracy_score(
+                    y_true,
+                    y_pred,
+                )
+            ),
+            'balanced_accuracy': float(
+                metrics.balanced_accuracy_score(
+                    y_true,
+                    y_pred,
+                )
+            ),
+            'precision': float(
+                metrics.precision_score(
+                    y_true,
+                    y_pred,
+                    zero_division=0,
+                )
+            ),
+            'sensitivity': float(
+                metrics.recall_score(
+                    y_true,
+                    y_pred,
+                    zero_division=0,
+                )
+            ),
+            'specificity': float(
+                tn / (tn + fp)
+            ) if (tn + fp) > 0 else np.nan,
+            'npv': float(
+                tn / (tn + fn)
+            ) if (tn + fn) > 0 else np.nan,
+            'f1': float(
+                metrics.f1_score(
+                    y_true,
+                    y_pred,
+                    zero_division=0,
+                )
+            ),
+            'mcc': float(
+                metrics.matthews_corrcoef(
+                    y_true,
+                    y_pred,
+                )
+            ),
+            'cohen_kappa': float(
+                metrics.cohen_kappa_score(
+                    y_true,
+                    y_pred,
+                )
+            ),
+            'tp': int(tp),
+            'tn': int(tn),
+            'fp': int(fp),
+            'fn': int(fn),
+            'confusion_matrix': metrics.confusion_matrix(
+                y_true,
+                y_pred,
+                labels=[0, 1],
+            ),
         }
+
         if score_col is not None:
-            result['auc'] = float(_safe_auc(y_true, df[score_col].to_numpy()))
+            score = df[score_col].to_numpy(
+                dtype=float
+            )
+            result['auc'] = float(
+                _safe_auc(
+                    y_true,
+                    score,
+                )
+            )
+            result['pr_auc'] = float(
+                metrics.average_precision_score(
+                    y_true,
+                    score,
+                )
+            )
+            result['brier_score'] = float(
+                metrics.brier_score_loss(
+                    y_true,
+                    score,
+                )
+            )
+
         return result
 
-    model_metrics = _metrics_for('model_prediction', 'model_probability_malignant')
-    strict_metrics = _metrics_for('final_prediction_strict', 'model_probability_malignant')
-    weighted_metrics = _metrics_for('final_prediction_weighted', 'weighted_malignant_probability')
-    selected_metrics = _metrics_for('final_prediction', 'selected_score')
-
-    accept_mask = df['accept_guidance'].to_numpy(dtype=bool)
-    relabel_mask = ~accept_mask
-    accept_count = int(accept_mask.sum())
-    relabel_count = int(relabel_mask.sum())
-    total_samples = max(len(df), 1)
-
-    accept_correct = int((df.loc[accept_mask, 'final_prediction_strict'] == df.loc[accept_mask, 'clean_label']).sum()) if accept_count > 0 else 0
-    relabel_correct = int((df.loc[relabel_mask, 'final_prediction_strict'] == df.loc[relabel_mask, 'clean_label']).sum()) if relabel_count > 0 else 0
-
-    guided_label_accuracy = float(metrics.accuracy_score(y_true, df['guided_label'].to_numpy()))
-    model_guided_agreement = float(np.mean(df['model_prediction'].to_numpy() == df['guided_label'].to_numpy()))
-    strict_weighted_agreement = float(np.mean(df['final_prediction_strict'].to_numpy() == df['final_prediction_weighted'].to_numpy()))
-    noisy_guided_count = int(df['is_guided_label_noisy'].sum())
-
-    print("\n" + "=" * 80)
-    print("GUIDED-LABEL TEST METRICS SUMMARY")
-    print("=" * 80)
-    print(f"Test samples:                  {total_samples}")
-    print(f"Synthetic guided-label noise:  {noisy_guided_count}/{total_samples} ({100.0 * noisy_guided_count / total_samples:.1f}%)")
-    print(f"Guided-label accuracy:         {guided_label_accuracy:.4f}")
-    print(f"Model-only accuracy:           {model_metrics['accuracy']:.4f}")
-    print(f"Strict guided accuracy:        {strict_metrics['accuracy']:.4f}")
-    print(f"Weighted guided accuracy:      {weighted_metrics['accuracy']:.4f}")
-    print(f"Selected final accuracy:       {selected_metrics['accuracy']:.4f}")
-    print(f"Accepted guided labels:        {accept_count} ({100.0 * accept_count / total_samples:.1f}%)")
-    print(f"Relabeled samples:             {relabel_count} ({100.0 * relabel_count / total_samples:.1f}%)")
-    print(f"Accuracy among accepted:       {accept_correct / accept_count:.4f}" if accept_count > 0 else "Accuracy among accepted:       n/a")
-    print(f"Accuracy among relabeled:      {relabel_correct / relabel_count:.4f}" if relabel_count > 0 else "Accuracy among relabeled:      n/a")
-    print(f"Model/guided agreement:        {model_guided_agreement:.4f}")
-    print(f"Strict/weighted agreement:     {strict_weighted_agreement:.4f}")
-    print(f"Model AUC:                     {model_metrics.get('auc', 0.5):.4f}")
-    print(f"Weighted AUC:                  {weighted_metrics.get('auc', 0.5):.4f}")
-    print("=" * 80 + "\n")
-
-    os.makedirs(export_dir, exist_ok=True)
-    csv_name = (
-        f"guided_test_results_rtest_{r_test:.2f}"
-        f"_theta_{theta_d:.2f}_weight_{guidance_weight:.2f}.csv"
+    guided_metrics = _metrics_for(
+        'guided_label',
+        None,
     )
-    csv_path = osp.join(export_dir, csv_name)
-    df.to_csv(csv_path, index=False)
+    model_metrics = _metrics_for(
+        'model_prediction',
+        'model_probability_malignant',
+    )
+    strict_metrics = _metrics_for(
+        'final_prediction_strict',
+        None,
+    )
+    weighted_metrics = _metrics_for(
+        'final_prediction_weighted',
+        'weighted_malignant_probability',
+    )
+    gmm_strict_metrics = _metrics_for(
+        'final_prediction_gmm_strict',
+        None,
+    )
+    gmm_adaptive_metrics = _metrics_for(
+        'final_prediction_gmm_adaptive',
+        'gmm_adaptive_malignant_probability',
+    )
+    selected_metrics = _metrics_for(
+        'final_prediction',
+        (
+            'gmm_adaptive_malignant_probability'
+            if guided_decision_mode == 'gmm_adaptive'
+            else 'selected_score'
+        ),
+    )
+
+    guided_label_accuracy = float(
+        guided_metrics['accuracy']
+    )
+    noisy_guided_count = int(
+        df['is_guided_label_noisy'].sum()
+    )
+    total_samples = max(
+        len(df),
+        1,
+    )
+
+    gmm_retained_count = int(
+        df['gmm_retain_guidance'].sum()
+    )
+    gmm_overridden_count = int(
+        total_samples
+        - gmm_retained_count
+    )
+
+    print('\n' + '=' * 80)
+    print('GUIDED-LABEL AND GMM CONSENSUS SUMMARY')
+    print('=' * 80)
+    print(
+        f'Test samples:                    {total_samples}'
+    )
+    print(
+        f'Synthetic guided-label noise:    '
+        f'{noisy_guided_count}/{total_samples} '
+        f'({100.0 * noisy_guided_count / total_samples:.1f}%)'
+    )
+    print(
+        f'Initial guided-label accuracy:   '
+        f'{guided_label_accuracy:.4f}'
+    )
+    print(
+        f'Model-only accuracy:             '
+        f'{model_metrics["accuracy"]:.4f}'
+    )
+    print(
+        f'GMM strict accuracy:             '
+        f'{gmm_strict_metrics["accuracy"]:.4f}'
+    )
+    print(
+        f'GMM adaptive accuracy:           '
+        f'{gmm_adaptive_metrics["accuracy"]:.4f}'
+    )
+    print(
+        f'GMM guidance retained:           '
+        f'{gmm_retained_count}/{total_samples}'
+    )
+    print(
+        f'GMM guidance overridden:         '
+        f'{gmm_overridden_count}/{total_samples}'
+    )
+    print(
+        f'GMM losses outside train range:  '
+        f'{int(df["gmm_loss_outside_train_range"].sum())}'
+    )
+    print(
+        f'Model AUC:                       '
+        f'{model_metrics.get("auc", np.nan):.4f}'
+    )
+    print(
+        f'GMM adaptive AUC:                '
+        f'{gmm_adaptive_metrics.get("auc", np.nan):.4f}'
+    )
+    print('=' * 80 + '\n')
+
+    os.makedirs(
+        export_dir,
+        exist_ok=True,
+    )
+    csv_name = (
+        f'guided_test_results_rtest_{r_test:.2f}'
+        f'_epoch{int(epoch)}'
+        f'_theta_{theta_d:.2f}'
+        f'_weight_{guidance_weight:.2f}.csv'
+    )
+    csv_path = osp.join(
+        export_dir,
+        csv_name,
+    )
+    df.to_csv(
+        csv_path,
+        index=False,
+    )
+
+    print('\n[SMUrF Guided Test] CSV saved successfully:')
+    print(osp.abspath(csv_path))
 
     return {
+        'guided_metrics': guided_metrics,
         'model_metrics': model_metrics,
         'strict_metrics': strict_metrics,
         'weighted_metrics': weighted_metrics,
+        'gmm_strict_metrics': gmm_strict_metrics,
+        'gmm_adaptive_metrics': gmm_adaptive_metrics,
         'selected_metrics': selected_metrics,
         'selected_final_acc': selected_metrics['accuracy'],
         'guided_label_accuracy': guided_label_accuracy,
-        'accept_count': accept_count,
-        'relabel_count': relabel_count,
-        'accept_accuracy': accept_correct / accept_count if accept_count > 0 else 0.0,
-        'relabel_accuracy': relabel_correct / relabel_count if relabel_count > 0 else 0.0,
-        'model_guided_agreement': model_guided_agreement,
-        'strict_weighted_agreement': strict_weighted_agreement,
+        'gmm_retained_count': gmm_retained_count,
+        'gmm_overridden_count': gmm_overridden_count,
         'noisy_guided_count': noisy_guided_count,
+        'gmm_parameter_path': gmm_parameters.get(
+            'parameter_path'
+        ),
         'csv_path': csv_path,
         'sample_data': df,
     }

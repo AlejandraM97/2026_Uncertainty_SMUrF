@@ -8,8 +8,8 @@ import numpy as np
 import torch.nn as nn
 import torch.distributed as dist
 
-from models.basic_template_nodules_SPD_MorphM_GuidedTest import TrainTask
-from models.basic_template_nodules_SPD_MorphM_GuidedTest import LungNoduleDataset
+from models.basic_template_nodules_SPD_MorphM_GuidedTest_Rad import TrainTask
+from models.basic_template_nodules_SPD_MorphM_GuidedTest_Rad import LungNoduleDataset
 
 # from models.basic_template_nodules_SPD_CL_Seg_Dilat import TrainTask
 # from models.basic_template_nodules_SPD_CL_Seg_Dilat import LungNoduleDataset
@@ -123,14 +123,6 @@ class TCL(TrainTask):
         local_cluster_labels = []
         for inputs in tqdm.tqdm(loader, disable=not self.verbose):
             images, labels = convert_to_cuda(inputs)
-
-            # print("ESTOY DENTRO DE extract_features")
-            # # images, labels = batch
-            # print(">> batch images type:", type(images))
-            # print(">> batch images len:", len(images))
-            # print(">> shape vista 0:", images[0].shape, images[1].shape)
-            # print(">> labels:", labels.shape)
-
             local_labels.append(labels)
             x = encoder(images.double())
             local_cluster_labels.append(F.softmax(classifier(x), dim=1))
@@ -217,15 +209,15 @@ class TCL(TrainTask):
 
         import os
         noise = '0.1'
-        test_noise_it = '0.6'
+        test_noise_it = 'R4'
 
-        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_clean_labels.npy"), clean_labels.cpu())
-        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_confidence.npy"), confidence.cpu())
-        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_test_labels.npy"), test_labels.cpu())
-        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_test_cluster_labels.npy"), test_cluster_labels.cpu())
-        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_cluster_labels.npy"), cluster_labels.cpu())
-        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "_test_cluster_labels_argmax.npy"), torch.argmax(test_cluster_labels, dim=1).double().mean().cpu())
-        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_TES" + str(test_noise_it), str(n_iter) + "test_features.npy"), test_features.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_" + str(test_noise_it), str(n_iter) + "_clean_labels.npy"), clean_labels.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_" + str(test_noise_it), str(n_iter) + "_confidence.npy"), confidence.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_" + str(test_noise_it), str(n_iter) + "_test_labels.npy"), test_labels.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_" + str(test_noise_it), str(n_iter) + "_test_cluster_labels.npy"), test_cluster_labels.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_" + str(test_noise_it), str(n_iter) + "_cluster_labels.npy"), cluster_labels.cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_" + str(test_noise_it), str(n_iter) + "_test_cluster_labels_argmax.npy"), torch.argmax(test_cluster_labels, dim=1).double().mean().cpu())
+        np.save(os.path.join("/Data/arumota/2026_Uncertainty_SMUrF/test_labels_" + "TR" + noise + "_" + str(test_noise_it), str(n_iter) + "test_features.npy"), test_features.cpu())
 
         self.logger.msg([estimated_noise_ratio, noise_accuracy,
                          context_noise_auc, train_acc, test_acc, knn_acc], n_iter)

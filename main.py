@@ -18,7 +18,7 @@ from datetime import datetime
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
-from models.basic_template_nodules_SPD_MorphM_GuidedTest import TrainTask
+from models.basic_template_nodules_SPD_MorphM_GuidedTest_Rad import TrainTask
 # from models.basic_template_nodules_SPD_CL_Seg_Dilat import TrainTask
 # from models.basic_template_nodules_ResNet_CL_Seg_Dilat import TrainTask
 

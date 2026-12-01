@@ -1,0 +1,50 @@
+# Add or replace these fields in a COPY of the original training YAML.
+train_noise: 0.1
+guided_test: true
+guided_test_only: false
+r_test: 0.4
+test_noise_seed: 42
+theta_d: 0.70
+guidance_weight: 0.30
+guided_decision_mode: weighted
+guided_export_root: /Data/arumota/2026_Uncertainty_SMUrF
+
+guided_decision_mode: gmm_adaptive
+gmm_clean_threshold: 0.50
+gmm_reg_covar: 1.0e-6
+gmm_n_init: 10
+
+resume_name: SMURF_TR0.1_TES0.4
+resume_epoch: 0
+save_checkpoints: false
+
+batch_size: 64
+num_devices: 1
+
+wandb: true
+project_name: TLC_SOA
+entity: arumota_bivl2ab
+
+dataset: LIDC
+resized_crop_scale: 0.2
+label_file: models/tcl/data/sym_noise_LIDC_90.npy
+encoder_name: spd_head_module
+epochs: 250
+feat_dim: 256
+img_size: 32
+learning_rate: 0.0002
+learning_eta_min: 0.01
+syncbn: true
+reassign: 1
+save_freq: 1
+temp: 0.25
+use_gaussian_blur: false
+warmup_epochs: 100
+weight_decay: 0.001
+dist: true
+num_workers: 1
+
+model_name: tcl
+sep_gmm: true
+scale2: 1.
+mixup_alpha: 1.0

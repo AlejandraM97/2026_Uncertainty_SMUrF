@@ -1,0 +1,14 @@
+# Add or replace these fields in a COPY of the original training YAML.
+train_noise: 0.1
+guided_test: true
+guided_test_only: true
+r_test: 0.1
+test_noise_seed: 42
+theta_d: 0.70
+guidance_weight: 0.30
+guided_decision_mode: weighted
+guided_export_root: /Data/arumota/2026_Uncertainty_SMUrF
+resume_name: SMURF_TR0.1_TES0.1
+resume_epoch: 200
+wandb: false
+save_checkpoints: false

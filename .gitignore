@@ -215,3 +215,7 @@ logs/
 *.npy
 *.pdf
 *.png
+*.csv
+*.json
+*.npz
+*.svg

@@ -3,8 +3,8 @@ import argparse
 import copy
 import torch.nn as nn
 
-from models.basic_template_nodules_SPD_MorphM_GuidedTest import TrainTask
-from models.basic_template_nodules_SPD_MorphM_GuidedTest import LungNoduleDataset
+from models.basic_template_nodules_SPD_MorphM_GuidedTest_Rad import TrainTask
+from models.basic_template_nodules_SPD_MorphM_GuidedTest_Rad import LungNoduleDataset
 
 # from models.basic_template_nodules_SPD_CL_Seg_Dilat import TrainTask
 # from models.basic_template_nodules_SPD_CL_Seg_Dilat import LungNoduleDataset
